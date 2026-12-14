@@ -438,6 +438,14 @@ class YouTubeIngestionService:
             or f_status.status.value != "extraction_completed"
         )
         if request.run_frame_extraction and need_extract:
+            # Propagate auto_generate_pdf flag cleanly so extraction -> OCR -> PDF completes automatically
+            try:
+                vid_meta = self.video_service._read_metadata_file(vid)
+                vid_meta["auto_run_ocr"] = bool(request.run_ocr)
+                vid_meta["auto_generate_pdf"] = bool(request.generate_pdf and request.run_ocr)
+                self.video_service._write_metadata_file(vid, vid_meta)
+            except Exception:
+                pass
             mode = normalize_extraction_mode(request.mode or proj.quality.value)
             req = FrameExtractionRequest(
                 mode=mode.value,
@@ -449,13 +457,27 @@ class YouTubeIngestionService:
                 auto_run_ocr=request.run_ocr,
             )
             frame_svc.start_extraction(vid, req)
-            return self.get_project_status(project_id)
+            return self.get_project_status(
+                project_id,
+                owner_user_id=owner_user_id,
+                enforce_owner=enforce_owner,
+            )
 
         if request.run_ocr and f_status.status.value == "extraction_completed":
+            try:
+                vid_meta = self.video_service._read_metadata_file(vid)
+                vid_meta["auto_generate_pdf"] = bool(request.generate_pdf)
+                self.video_service._write_metadata_file(vid, vid_meta)
+            except Exception:
+                pass
             ocr_svc = OCRJobService(self.settings)
             o_status = ocr_svc.get_status(vid)
             if o_status.status in ACTIVE_OCR_JOB_STATUSES:
-                return self.get_project_status(project_id)
+                return self.get_project_status(
+                    project_id,
+                    owner_user_id=owner_user_id,
+                    enforce_owner=enforce_owner,
+                )
             if request.force_reprocess or o_status.status in {
                 OCRJobStatusEnum.AWAITING_OCR,
                 OCRJobStatusEnum.FAILED,
@@ -474,7 +496,30 @@ class YouTubeIngestionService:
                             project_id=proj.id,
                         ),
                     )
-        return self.get_project_status(project_id)
+            elif request.generate_pdf and o_status.status in {
+                OCRJobStatusEnum.OCR_COMPLETED,
+                OCRJobStatusEnum.REVIEW_REQUIRED,
+            }:
+                from app.schemas.notes_schema import PDFGenerationRequest
+                from app.services.notes_job_service import NotesJobService
+
+                try:
+                    NotesJobService(self.settings).ensure_pdf_ready(
+                        vid,
+                        PDFGenerationRequest(
+                            output_mode=proj.outputMode,
+                            project_id=proj.id,
+                            force_regenerate=request.force_reprocess,
+                        ),
+                    )
+                except HTTPException as exc:
+                    if exc.status_code != status.HTTP_409_CONFLICT:
+                        raise
+        return self.get_project_status(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
 
     @staticmethod
     def _derive_pipeline_stage_label(

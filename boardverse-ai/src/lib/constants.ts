@@ -133,7 +133,7 @@ export const PROCESSING_QUALITY_OPTIONS: ProcessingQualityOption[] = [
 
 export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettings = {
   workspaceName: "Personal Study Studio",
-  userName: "Alex Rivera",
+  userName: "Learner",
   userRole: "ML & Engineering Learner",
   defaultOutputMode: "hybrid",
   defaultQuality: "balanced",

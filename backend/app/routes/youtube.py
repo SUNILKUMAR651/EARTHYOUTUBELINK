@@ -99,7 +99,7 @@ def ingest_authorized_direct_media_url(
         media_url=payload.media_url,
         auto_extract_frames=payload.auto_extract_frames,
         auto_run_ocr=payload.auto_run_ocr,
-        auto_generate_pdf=payload.auto_run_ocr,
+        auto_generate_pdf=payload.auto_generate_pdf,
         background_tasks=background_tasks,
         owner_user_id=user.id if user else None,
         enforce_owner=user is not None,

@@ -630,6 +630,7 @@ export async function ingestAuthorizedDirectMediaUrl(
     media_url: string;
     auto_extract_frames?: boolean;
     auto_run_ocr?: boolean;
+    auto_generate_pdf?: boolean;
   }
 ): Promise<YouTubeIngestionResponse> {
   return requestJson<YouTubeIngestionResponse>(
@@ -649,6 +650,7 @@ export async function processYouTubeProject(
     mode?: string;
     run_frame_extraction?: boolean;
     run_ocr?: boolean;
+    generate_pdf?: boolean;
     force_reprocess?: boolean;
   } = {}
 ): Promise<YouTubeProjectStatusResponse> {

@@ -429,3 +429,99 @@ def test_phase9_full_auto_video_to_pdf_all_modes_and_missing_history_error(tmp_p
     finally:
         app.dependency_overrides.clear()
         AuthService.reset_rate_limiter()
+
+
+def test_phase9_authorized_youtube_project_to_pdf_pipeline(tmp_path: Path) -> None:
+    """
+    Verify compliant YouTube integration:
+    - Watch-URL-only YouTube projects report direct_ingestion_unavailable & reject reconstruction (HTTP 422).
+    - Attaching an authorized local video via /youtube/projects/{id}/associate-video preserves YouTube metadata
+      and automatically runs Prep -> Frame Extraction -> OCR -> Reconstruction -> PDF Ready without manual steps.
+    """
+    AuthService.reset_rate_limiter()
+    s = _phase9_settings(tmp_path)
+    app.dependency_overrides[get_settings] = lambda: s
+    try:
+        with TestClient(app) as client:
+            reg = client.post(
+                "/api/v1/auth/register",
+                json={"email": "ytstudent@test.io", "password": "YtStudentPassword1!"},
+            )
+            assert reg.status_code == 201
+            headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+
+            # 1. Fetch YouTube metadata and create YouTube project
+            with patch(
+                "app.services.youtube_service.YouTubeService._http_get_json",
+                return_value={
+                    "title": "Linear Algebra Lecture",
+                    "author_name": "OpenCourseWare",
+                    "thumbnail_url": "https://i.ytimg.com/vi/e40N_MdZR4I/hqdefault.jpg",
+                },
+            ):
+                meta_res = client.post(
+                    "/api/v1/youtube/metadata",
+                    json={"youtube_url": "https://www.youtube.com/watch?v=e40N_MdZR4I"},
+                    headers=headers,
+                )
+            assert meta_res.status_code == 200
+            meta = meta_res.json()
+            assert meta["ingestion_supported"] is False
+
+            yt_proj = {
+                "id": "yt-auto-pdf-proj-1",
+                "title": "YouTube Auth Lecture",
+                "subject": "maths",
+                "sourceType": "youtube",
+                "youtubeUrl": "https://www.youtube.com/watch?v=e40N_MdZR4I",
+                "youtubeVideoId": "e40N_MdZR4I",
+                "outputMode": "hybrid",
+                "quality": "balanced",
+                "createdAt": "2026-12-14T18:45:00Z",
+                "youtubeMetadata": meta,
+            }
+            assert client.post("/api/v1/projects", json=yt_proj, headers=headers).status_code == 200
+
+            # Without authorized media, reconstruction is cleanly blocked with HTTP 422
+            guard = client.post("/api/v1/notes/project/yt-auto-pdf-proj-1/reconstruct", headers=headers)
+            assert guard.status_code == 422
+
+            # 2. Associate authorized local lecture MP4 with auto_generate_pdf=true
+            mp4 = _make_two_slide_lecture_mp4(tmp_path / "authorized_yt_lecture.mp4", s.ffmpeg_path)
+            with mp4.open("rb") as f:
+                assoc = client.post(
+                    "/api/v1/youtube/projects/yt-auto-pdf-proj-1/associate-video",
+                    files={"file": ("authorized_yt_lecture.mp4", f, "video/mp4")},
+                    data={
+                        "output_mode": "hybrid",
+                        "quality": "balanced",
+                        "auto_extract_frames": "true",
+                        "auto_run_ocr": "true",
+                        "auto_generate_pdf": "true",
+                    },
+                    headers=headers,
+                )
+            assert assoc.status_code == 200, assoc.text
+            assoc_json = assoc.json()
+            vid = assoc_json["upload"]["video_id"]
+
+            # 3. Poll YouTube unified status until pdf_ready=True
+            yt_st = None
+            for _ in range(180):
+                r = client.get("/api/v1/youtube/projects/yt-auto-pdf-proj-1/status", headers=headers)
+                assert r.status_code == 200
+                yt_st = r.json()
+                if yt_st.get("pdf_ready"):
+                    break
+                time.sleep(0.25)
+
+            assert yt_st is not None
+            assert yt_st["youtube_video_id"] == "e40N_MdZR4I"
+            assert yt_st["pdf_ready"] is True
+            assert yt_st["pipeline_stage_label"] == "PDF Ready"
+
+            dl = client.get(f"/api/v1/notes/{vid}/pdf/download", headers=headers)
+            assert dl.status_code == 200 and dl.content.startswith(b"%PDF")
+    finally:
+        app.dependency_overrides.clear()
+        AuthService.reset_rate_limiter()

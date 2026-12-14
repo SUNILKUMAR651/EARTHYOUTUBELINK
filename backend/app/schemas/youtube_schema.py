@@ -64,6 +64,7 @@ class YouTubeDirectMediaRequest(BaseModel):
     )
     auto_extract_frames: bool = Field(default=True)
     auto_run_ocr: bool = Field(default=False)
+    auto_generate_pdf: bool = Field(default=False)
 
 
 class YouTubeProcessRequest(BaseModel):
@@ -73,6 +74,7 @@ class YouTubeProcessRequest(BaseModel):
     )
     run_frame_extraction: bool = Field(default=True)
     run_ocr: bool = Field(default=True)
+    generate_pdf: bool = Field(default=True)
     force_reprocess: bool = Field(default=False)
 
 

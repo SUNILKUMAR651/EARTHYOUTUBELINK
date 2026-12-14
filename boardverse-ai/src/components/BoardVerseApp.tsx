@@ -529,6 +529,15 @@ export function BoardVerseApp() {
     );
   }
 
+  const displayUserName =
+    authUser.full_name?.trim() ||
+    (settings.userName !== "Alex Rivera" ? settings.userName.trim() : "") ||
+    authUser.email;
+  const displaySettings: WorkspaceSettings = {
+    ...settings,
+    userName: displayUserName,
+  };
+
   return (
     <div className="min-h-screen overflow-x-hidden bg-transparent text-slate-100">
       <Sidebar
@@ -536,7 +545,7 @@ export function BoardVerseApp() {
         onSelectSection={setActiveSection}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
-        settings={settings}
+        settings={displaySettings}
         projectCount={projects.length}
         backendConnection={backendConnection}
         onRetryBackend={handleManualRetryBackend}
@@ -564,7 +573,7 @@ export function BoardVerseApp() {
                   <div className="max-w-2xl">
                     <div className="inline-flex items-center gap-2 rounded-full border border-violet-500/30 bg-violet-500/15 px-3 py-1 text-xs font-medium text-violet-200">
                       <Sparkles className="h-3.5 w-3.5 text-violet-400" />
-                      <span>Welcome back, {settings.userName}</span>
+                      <span>Welcome back, {displayUserName}</span>
                     </div>
 
                     <h2 className="mt-3 text-2xl font-bold tracking-tight text-white sm:text-3xl">

@@ -150,7 +150,8 @@ npm.cmd run build
 
 ## Documentation, Security & Deployment Readiness
 
-- **Milestone Reports:** See `PHASE_3_REPORT.md` through `PHASE_9_REPORT.md`.
+- **Milestone Reports:** See `PHASE_3_REPORT.md` through `PHASE_9_REPORT.md` and [PHASE_9_FINAL_REPORT.md](./PHASE_9_FINAL_REPORT.md).
+- **YouTube Integration Note:** Public YouTube URLs retrieve official metadata cleanly (`youtube_oembed` / `youtube_data_api_v3`). Because YouTube does not allow unauthenticated stream extraction, attaching an authorized local video or permitted direct non-YouTube media URL triggers automatic FFmpeg → Frame Extraction → OCR → Reconstruction → PDF delivery cleanly.
 - **Production VPS Guide & Docker/Nginx Templates:** See [deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md), [deploy/docker-compose.yml](./deploy/docker-compose.yml), and [deploy/nginx.conf.example](./deploy/nginx.conf.example).
 - **Open Limitations:** See [KNOWN_ISSUES.md](./KNOWN_ISSUES.md).
 - **Sensitive & Runtime Data:** Local `.env` files, API keys, passwords, SQLite DBs, uploaded MP4s, extracted frames, OCR stores, generated PDFs, `venv/`, `node_modules/`, `.next/`, and recovery `backups/` are excluded by `.gitignore`.

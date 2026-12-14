@@ -571,6 +571,7 @@ export function ProjectCard({
         media_url: trimmed,
         auto_extract_frames: true,
         auto_run_ocr: autoRunOcrOnAssociate,
+        auto_generate_pdf: autoRunOcrOnAssociate,
       });
       if (ingestRes.upload) {
         const up = ingestRes.upload;
@@ -2335,7 +2336,7 @@ export function ProjectCard({
                 onChange={(e) => setAutoRunOcrOnAssociate(e.target.checked)}
                 className="rounded border-slate-600 bg-slate-900"
               />
-              <span>Auto-run OCR after extraction</span>
+              <span>Auto-run OCR &amp; generate PDF</span>
             </label>
           </div>
           {directMediaOpen && (

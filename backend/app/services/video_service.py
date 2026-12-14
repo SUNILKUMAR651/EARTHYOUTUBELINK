@@ -626,6 +626,7 @@ class VideoService:
             record["preparation_note"] = prep_note
             record["error_detail"] = None
             self._write_metadata_file(video_id, record)
+            self._sync_video_db(record)
 
             # Automatically queue Phase 4 frame extraction once Phase 3 succeeds
             self._trigger_auto_frame_extraction(video_id, record)
@@ -637,6 +638,7 @@ class VideoService:
                 record["error_detail"] = str(exc)
                 record["preparation_note"] = f"FFmpeg preparation failed: {exc}"
                 self._write_metadata_file(video_id, record)
+                self._sync_video_db(record)
             except Exception:
                 pass
 
