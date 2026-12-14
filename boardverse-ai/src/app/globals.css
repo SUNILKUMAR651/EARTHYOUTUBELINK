@@ -1,0 +1,70 @@
+@import "tailwindcss";
+
+:root {
+  --background: #060914;
+  --surface: #0b1122;
+  --surface-elevated: #111830;
+  --foreground: #f1f5f9;
+  --muted: #94a3b8;
+  --border-subtle: rgba(148, 163, 184, 0.14);
+  --accent-purple: #8b5cf6;
+  --accent-blue: #3b82f6;
+  --font-sans-stack: "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui,
+    -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono-stack: "Cascadia Mono", "Cascadia Code", ui-monospace,
+    SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@theme inline {
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --font-sans: var(--font-sans-stack);
+  --font-mono: var(--font-mono-stack);
+}
+
+html {
+  color-scheme: dark;
+}
+
+body {
+  background-color: var(--background);
+  background-image:
+    radial-gradient(
+      900px 500px at 12% -10%,
+      rgba(139, 92, 246, 0.16),
+      transparent 60%
+    ),
+    radial-gradient(
+      800px 460px at 88% 0%,
+      rgba(59, 130, 246, 0.14),
+      transparent 55%
+    );
+  color: var(--foreground);
+  font-family: var(--font-sans-stack);
+  min-height: 100vh;
+}
+
+/* Accessible keyboard focus indicator */
+:focus-visible {
+  outline: 2px solid #8b5cf6;
+  outline-offset: 2px;
+}
+
+/* Subtle dark scrollbar */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #060914;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(139, 92, 246, 0.45);
+}
