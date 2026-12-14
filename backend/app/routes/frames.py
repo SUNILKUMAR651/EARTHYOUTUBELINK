@@ -5,6 +5,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 
 from app.config import Settings, get_settings
+from app.dependencies.auth import (
+    assert_video_access,
+    get_user_video_ids,
+    require_authenticated_user,
+)
+from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.frame_schema import (
     CandidateEventTypeEnum,
     ExtractedFrameMetadata,
@@ -38,12 +44,18 @@ def get_frame_storage_service(
 @router.get(
     "/frames/overview",
     response_model=FrameOverviewStatsResponse,
-    summary="Aggregate real Phase 4 extraction and review statistics across videos",
+    summary="Aggregate real Phase 4 extraction and review statistics across owned videos",
 )
 def get_frames_overview(
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FrameOverviewStatsResponse:
-    return storage.compute_overview_stats(FrameJobService.get_active_video_ids())
+    allowed_ids = get_user_video_ids(settings, user)
+    return storage.compute_overview_stats(
+        FrameJobService.get_active_video_ids(),
+        allowed_video_ids=allowed_ids,
+    )
 
 
 @router.post(
@@ -55,8 +67,11 @@ def get_frames_overview(
 def start_frame_extraction(
     video_id: str,
     payload: FrameExtractionRequest = Body(default=FrameExtractionRequest()),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     job_service: FrameJobService = Depends(get_frame_job_service),
 ) -> ExtractionStartResponse:
+    assert_video_access(settings, user, video_id)
     return job_service.start_extraction(video_id=video_id, request=payload)
 
 
@@ -67,8 +82,11 @@ def start_frame_extraction(
 )
 def get_frame_extraction_status(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     job_service: FrameJobService = Depends(get_frame_job_service),
 ) -> ExtractionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return job_service.get_status(video_id)
 
 
@@ -79,8 +97,11 @@ def get_frame_extraction_status(
 )
 def cancel_frame_extraction(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     job_service: FrameJobService = Depends(get_frame_job_service),
 ) -> ExtractionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return job_service.cancel_extraction(video_id)
 
 
@@ -93,8 +114,11 @@ def cancel_frame_extraction(
 def retry_frame_extraction(
     video_id: str,
     payload: FrameExtractionRequest | None = Body(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     job_service: FrameJobService = Depends(get_frame_job_service),
 ) -> ExtractionStartResponse:
+    assert_video_access(settings, user, video_id)
     return job_service.retry_extraction(video_id=video_id, override_request=payload)
 
 
@@ -106,10 +130,12 @@ def retry_frame_extraction(
 def get_frame_extraction_summary(
     video_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> ExtractionSummarySchema:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     summary, _ = storage.load_manifest(safe_vid, run_id=run_id)
     if summary is None:
@@ -127,10 +153,12 @@ def get_frame_extraction_summary(
 )
 def get_frame_review_selections(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FrameReviewSelectionSchema:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     return storage.load_review_selections(safe_vid)
 
@@ -143,10 +171,12 @@ def get_frame_review_selections(
 def update_frame_review_selections(
     video_id: str,
     payload: FrameReviewUpdateRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FrameReviewSelectionSchema:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     return storage.save_review_selections(
         video_id=safe_vid,
@@ -178,10 +208,12 @@ def list_extracted_frames(
         "selected",
     ] = Query(default="all"),
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FrameListResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
 
     summary, all_frames = storage.load_manifest(safe_vid, run_id=run_id)
@@ -279,10 +311,12 @@ def get_single_frame_metadata(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> ExtractedFrameMetadata:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     safe_fid = storage.validate_frame_id(frame_id)
     VideoService(settings).get_metadata(safe_vid)
     _, frames = storage.load_manifest(safe_vid, run_id=run_id)
@@ -303,10 +337,12 @@ def get_frame_original_image(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     img_path, media_type = storage.resolve_frame_image_path(
         video_id=safe_vid, frame_id=frame_id, kind="original", run_id=run_id
@@ -327,10 +363,12 @@ def get_frame_thumbnail_image(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: FrameStorageService = Depends(get_frame_storage_service),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     img_path, media_type = storage.resolve_frame_image_path(
         video_id=safe_vid, frame_id=frame_id, kind="thumbnail", run_id=run_id

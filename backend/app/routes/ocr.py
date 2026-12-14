@@ -5,6 +5,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
 
 from app.config import Settings, get_settings
+from app.dependencies.auth import (
+    assert_video_access,
+    get_user_video_ids,
+    require_authenticated_user,
+)
+from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.ocr_schema import (
     FrameOCRResult,
     FrameOCRStatusEnum,
@@ -42,12 +48,18 @@ def get_ocr_storage_service(
 @router.get(
     "/ocr/overview",
     response_model=OCROverviewStatsResponse,
-    summary="Aggregate real Phase 5 OCR processing and review statistics across videos",
+    summary="Aggregate real Phase 5 OCR processing and review statistics across owned videos",
 )
 def get_ocr_overview(
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> OCROverviewStatsResponse:
-    return storage.compute_overview_stats(OCRJobService.get_active_video_ids())
+    allowed_ids = get_user_video_ids(settings, user)
+    return storage.compute_overview_stats(
+        OCRJobService.get_active_video_ids(),
+        allowed_video_ids=allowed_ids,
+    )
 
 
 @router.post(
@@ -59,8 +71,11 @@ def get_ocr_overview(
 def start_ocr_processing(
     video_id: str,
     payload: OCRStartRequest = Body(default=OCRStartRequest()),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRStartResponse:
+    assert_video_access(settings, user, video_id)
     return service.start_ocr(video_id=video_id, request=payload)
 
 
@@ -71,8 +86,11 @@ def start_ocr_processing(
 )
 def get_ocr_status(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_status(video_id)
 
 
@@ -83,8 +101,11 @@ def get_ocr_status(
 )
 def cancel_ocr_processing(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.cancel_ocr(video_id)
 
 
@@ -97,8 +118,11 @@ def cancel_ocr_processing(
 def retry_failed_ocr_frames(
     video_id: str,
     project_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRStartResponse:
+    assert_video_access(settings, user, video_id)
     return service.retry_failed(video_id=video_id, project_id=project_id)
 
 
@@ -111,8 +135,11 @@ def retry_failed_ocr_frames(
 def reprocess_selected_ocr_frames(
     video_id: str,
     payload: OCRReprocessRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRStartResponse:
+    assert_video_access(settings, user, video_id)
     req = OCRStartRequest(
         scope=OCRScopeEnum.CUSTOM,
         frame_ids=payload.frame_ids,
@@ -138,8 +165,11 @@ def reprocess_selected_ocr_frames(
 def reprocess_low_confidence_ocr_frames(
     video_id: str,
     payload: OCRLowConfidenceReprocessRequest = Body(default=OCRLowConfidenceReprocessRequest()),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> OCRStartResponse:
+    assert_video_access(settings, user, video_id)
     return service.reprocess_low_confidence(video_id=video_id, payload=payload)
 
 
@@ -169,10 +199,12 @@ def list_ocr_results(
         "timestamp_asc", "timestamp_desc", "confidence_asc", "confidence_desc"
     ] = Query(default="timestamp_asc"),
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> OCRResultListResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
 
     summary, all_results = storage.load_results(safe_vid, ocr_run_id=run_id)
@@ -254,10 +286,12 @@ def get_single_ocr_result(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> FrameOCRResult:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     safe_fid = storage.validate_id(frame_id, "frame_id")
     VideoService(settings).get_metadata(safe_vid)
 
@@ -279,10 +313,12 @@ def get_ocr_processed_image(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     img_path = storage.resolve_processed_image_path(
         video_id=safe_vid, frame_id=frame_id, ocr_run_id=run_id
@@ -302,10 +338,12 @@ def get_ocr_mask_image(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     img_path = storage.resolve_aux_image_path(
         video_id=safe_vid, frame_id=frame_id, subdir="masks", ocr_run_id=run_id
@@ -325,10 +363,12 @@ def get_ocr_equation_crop(
     video_id: str,
     frame_id: str,
     run_id: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     img_path = storage.resolve_aux_image_path(
         video_id=safe_vid, frame_id=frame_id, subdir="equations", ocr_run_id=run_id
@@ -349,8 +389,11 @@ def update_manual_board_region(
     video_id: str,
     frame_id: str,
     payload: ManualBoardRegionRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> FrameOCRResult:
+    assert_video_access(settings, user, video_id)
     return service.update_manual_board_region(video_id=video_id, frame_id=frame_id, payload=payload)
 
 
@@ -360,10 +403,12 @@ def update_manual_board_region(
 )
 def reset_video_board_region(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
     storage: OCRStorageService = Depends(get_ocr_storage_service),
 ) -> dict:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     VideoService(settings).get_metadata(safe_vid)
     removed = storage.delete_video_board_region(safe_vid)
     return {"video_id": safe_vid, "reset": removed}
@@ -378,8 +423,11 @@ def save_ocr_text_correction(
     video_id: str,
     frame_id: str,
     payload: OCRTextCorrectionRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> FrameOCRResult:
+    assert_video_access(settings, user, video_id)
     return service.save_manual_correction(
         video_id=video_id,
         frame_id=frame_id,
@@ -397,8 +445,11 @@ def update_ocr_review_flag(
     video_id: str,
     frame_id: str,
     payload: OCRReviewUpdateRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: OCRJobService = Depends(get_ocr_job_service),
 ) -> FrameOCRResult:
+    assert_video_access(settings, user, video_id)
     return service.update_review_flag(
         video_id=video_id,
         frame_id=frame_id,

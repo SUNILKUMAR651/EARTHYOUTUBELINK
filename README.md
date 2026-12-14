@@ -10,21 +10,25 @@
 
 ```text
 BoardVerse AI/
-├── backend/                  # FastAPI backend, OpenCV CV pipeline, Tesseract OCR, fpdf2 PDF engine
-│   ├── app/                  # Application routes, schemas, and core CV/OCR/reconstruction/PDF services
+├── deploy/                   # Production Dockerfiles, docker-compose, Nginx HTTPS config, and deployment guide
+├── backend/                  # FastAPI backend, OpenCV CV pipeline, Tesseract OCR, fpdf2 PDF engine, SQLite/PostgreSQL DB
+│   ├── app/                  # Routes, schemas, auth dependencies, DB models/migrations, CV/OCR/PDF services
 │   ├── assets/fonts/         # Devanagari/Unicode TTF fonts (NirmalaUI Regular & Bold) for HarfBuzz shaping
-│   ├── tests/                # Backend pytest regression suite
-│   ├── .env.example          # Backend environment configuration template (copy to backend/.env)
-│   └── requirements.txt      # Python package dependencies
-├── boardverse-ai/            # Next.js 16 + TypeScript + Tailwind CSS dark-theme frontend & Notes Studio
+│   ├── scripts/              # Non-destructive Phase 9 DB migration & ownership recovery CLI
+│   ├── tests/                # Backend pytest regression & Phase 9 production-readiness suites
+│   ├── .env.example          # Backend development environment template (copy to backend/.env)
+│   ├── .env.production.example # Backend PostgreSQL + HTTPS production environment template
+│   └── requirements.txt      # Python package dependencies (includes sqlalchemy>=2.0.30)
+├── boardverse-ai/            # Next.js 16 + TypeScript + Tailwind CSS dark-theme frontend & Auth Workspace
 │   ├── public/               # Static frontend SVG assets
-│   ├── src/                  # App Router pages, dashboard, PDF Studio, and side-by-side Notes Editor
+│   ├── src/                  # App Router pages, AuthGate, dashboard, PDF Studio, side-by-side Notes Editor
 │   ├── .env.example          # Frontend environment template (copy to boardverse-ai/.env.local)
+│   ├── .env.production.example # Frontend production API origin template
 │   ├── package.json          # Node.js dependencies and scripts
 │   └── package-lock.json     # Locked frontend dependency tree
-├── PHASE_3_REPORT.md ... PHASE_8_3_REPORT.md   # Chronological milestone & verification reports
+├── PHASE_3_REPORT.md ... PHASE_9_REPORT.md   # Chronological milestone & verification reports
 ├── KNOWN_ISSUES.md           # Documented PDF quality edge cases and open limitations
-└── .gitignore                # Excludes secrets, .env files, venv, node_modules, media, frames, PDFs, backups
+└── .gitignore                # Excludes secrets, .env files, venv, node_modules, media, frames, PDFs, DBs, backups
 ```
 
 ---
@@ -66,6 +70,16 @@ Review `backend/.env` and replace placeholder values only if needed:
 - `FFMPEG_PATH` / `FFPROBE_PATH` / `TESSERACT_PATH`
 - Optional `YOUTUBE_API_KEY` (leave blank to use public YouTube oEmbed metadata without duration quota)
 - Optional `AUTHORIZED_MEDIA_DIR` for explicitly authorized local `<youtube_id>.mp4` files
+- `AUTH_REQUIRED=true` (enforces registration, login, project ownership isolation, and session expiration)
+- Optional `DATABASE_URL` (leave blank for portable SQLite in `backend/outputs/boardverse.db`, or set PostgreSQL URL in production)
+
+Initialize the relational database (optional — also runs automatically at backend startup):
+
+```powershell
+.\venv\Scripts\python.exe scripts\migrate_phase9_db.py
+# To recover unassigned local Phase 1-8.3 projects for a registered account:
+.\venv\Scripts\python.exe scripts\migrate_phase9_db.py --claim-owner your-email@example.com
+```
 
 ### 2. Frontend Setup (`boardverse-ai/`)
 
@@ -134,8 +148,9 @@ npm.cmd run build
 
 ---
 
-## Documentation & Checkpoint Status
+## Documentation, Security & Deployment Readiness
 
-- **Milestone Reports:** See `PHASE_3_REPORT.md` through `PHASE_8_3_REPORT.md`.
+- **Milestone Reports:** See `PHASE_3_REPORT.md` through `PHASE_9_REPORT.md`.
+- **Production VPS Guide & Docker/Nginx Templates:** See [deploy/DEPLOYMENT.md](./deploy/DEPLOYMENT.md), [deploy/docker-compose.yml](./deploy/docker-compose.yml), and [deploy/nginx.conf.example](./deploy/nginx.conf.example).
 - **Open Limitations:** See [KNOWN_ISSUES.md](./KNOWN_ISSUES.md).
-- **Sensitive & Runtime Data:** Local `.env` files, API keys, uploaded MP4s, extracted frames, OCR stores, generated PDFs, `venv/`, `node_modules/`, `.next/`, and recovery `backups/` are excluded by `.gitignore`.
+- **Sensitive & Runtime Data:** Local `.env` files, API keys, passwords, SQLite DBs, uploaded MP4s, extracted frames, OCR stores, generated PDFs, `venv/`, `node_modules/`, `.next/`, and recovery `backups/` are excluded by `.gitignore`.

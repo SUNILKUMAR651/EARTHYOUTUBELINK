@@ -6,12 +6,14 @@ import {
   BookOpen,
   FileVideo,
   FolderOpen,
+  KeyRound,
   Link2,
   PlusCircle,
   Search,
   Sparkles,
   Trash2,
 } from "lucide-react";
+import { AuthGate } from "@/components/AuthGate";
 import { DashboardStats } from "@/components/DashboardStats";
 import { Header } from "@/components/Header";
 import { NewProjectForm } from "@/components/NewProjectForm";
@@ -24,15 +26,22 @@ import { YouTubeUrlInput } from "@/components/YouTubeUrlInput";
 import { OUTPUT_MODE_OPTIONS } from "@/lib/constants";
 import {
   checkBackendHealth,
+  claimLegacyOwnership,
   deleteBackendProject,
+  fetchCurrentUser,
+  getAuthToken,
   getFramesOverview,
   getNotesOverview,
   getOcrOverview,
   getYouTubeIngestionCapabilities,
   listBackendProjects,
   listUploadedVideos,
+  logoutAccount,
+  persistUserSettings,
   recoverBackendUploadProjects,
   saveBackendProject,
+  type AuthSessionResponse,
+  type AuthUserProfile,
   type BackendConnectionState,
 } from "@/lib/api";
 import {
@@ -102,6 +111,14 @@ export function BoardVerseApp() {
   const [projectFilter, setProjectFilter] = useState<"all" | VideoSourceType>(
     "all"
   );
+
+  // Authentication state (Phase 9)
+  const [authUser, setAuthUser] = useState<AuthUserProfile | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [authSessionNotice, setAuthSessionNotice] = useState<string | null>(null);
+  const [legacyClaimableCount, setLegacyClaimableCount] = useState(0);
+  const [recoveryCodeInput, setRecoveryCodeInput] = useState("");
+  const [recoveryFeedback, setRecoveryFeedback] = useState<string | null>(null);
 
   // Backend health status state (Phase 2+) & Phase 4 frame overview
   const [backendConnection, setBackendConnection] =
@@ -201,23 +218,54 @@ export function BoardVerseApp() {
   useEffect(() => {
     normalizeStoredProjects();
     const controller = new AbortController();
+    const token = getAuthToken();
+
     checkBackendHealth(controller.signal)
       .then((health) => {
         applyHealthResult(health);
-        syncProjectsWithBackend(controller.signal);
-        refreshFrameOverview(controller.signal);
-        getYouTubeIngestionCapabilities(controller.signal)
-          .then((caps) => {
-            if (!controller.signal.aborted) setYoutubeCapabilities(caps);
+        if (!token) {
+          setAuthChecked(true);
+          return;
+        }
+        fetchCurrentUser(controller.signal)
+          .then((profile) => {
+            if (controller.signal.aborted) return;
+            setAuthUser(profile);
+            setAuthChecked(true);
+            syncProjectsWithBackend(controller.signal);
+            refreshFrameOverview(controller.signal);
+            getYouTubeIngestionCapabilities(controller.signal)
+              .then((caps) => {
+                if (!controller.signal.aborted) setYoutubeCapabilities(caps);
+              })
+              .catch(() => {});
           })
-          .catch(() => {});
+          .catch(() => {
+            if (controller.signal.aborted) return;
+            setAuthUser(null);
+            setAuthChecked(true);
+          });
       })
       .catch((error: unknown) => {
         if (controller.signal.aborted) return;
         applyHealthError(error);
+        setAuthChecked(true);
       });
     return () => controller.abort();
   }, [applyHealthError, applyHealthResult, refreshFrameOverview, syncProjectsWithBackend]);
+
+  // Listen for 401 session expiration events globally
+  useEffect(() => {
+    const handleAuthExpired = () => {
+      setAuthUser(null);
+      setAuthChecked(true);
+      setAuthSessionNotice("Your authentication session expired. Please sign in again.");
+    };
+    window.addEventListener("boardverse:auth-expired", handleAuthExpired);
+    return () => {
+      window.removeEventListener("boardverse:auth-expired", handleAuthExpired);
+    };
+  }, []);
 
   // Keep backend connection status truthful across runtime errors, tab focus, and periodic checks
   useEffect(() => {
@@ -225,8 +273,10 @@ export function BoardVerseApp() {
       checkBackendHealth()
         .then((health) => {
           applyHealthResult(health);
-          syncProjectsWithBackend();
-          refreshFrameOverview();
+          if (authUser) {
+            syncProjectsWithBackend();
+            refreshFrameOverview();
+          }
         })
         .catch(applyHealthError);
     };
@@ -260,21 +310,75 @@ export function BoardVerseApp() {
       window.removeEventListener("focus", runProbe);
       clearInterval(interval);
     };
-  }, [applyHealthError, applyHealthResult, refreshFrameOverview, syncProjectsWithBackend]);
+  }, [applyHealthError, applyHealthResult, authUser, refreshFrameOverview, syncProjectsWithBackend]);
 
   const handleManualRetryBackend = () => {
     setBackendConnection({ status: "checking" });
     checkBackendHealth()
       .then((health) => {
         applyHealthResult(health);
-        syncProjectsWithBackend();
-        refreshFrameOverview();
+        if (authUser) {
+          syncProjectsWithBackend();
+          refreshFrameOverview();
+        }
       })
       .catch(applyHealthError);
   };
 
+  const handleAuthenticated = useCallback(
+    (session: AuthSessionResponse) => {
+      clearAllSavedProjects();
+      setAuthUser(session.user);
+      setAuthChecked(true);
+      setAuthSessionNotice(null);
+      setLegacyClaimableCount(session.legacy_claimable_count ?? 0);
+      syncProjectsWithBackend();
+      refreshFrameOverview();
+      getYouTubeIngestionCapabilities()
+        .then((caps) => setYoutubeCapabilities(caps))
+        .catch(() => {});
+    },
+    [refreshFrameOverview, syncProjectsWithBackend]
+  );
+
+  const handleLogout = useCallback(() => {
+    void logoutAccount()
+      .catch(() => {})
+      .finally(() => {
+        clearAllSavedProjects();
+        setAuthUser(null);
+        setFrameOverview(null);
+        setOcrOverview(null);
+        setNotesOverview(null);
+        setBackendVideoIds([]);
+        setLegacyClaimableCount(0);
+        setAuthSessionNotice("Signed out cleanly.");
+      });
+  }, []);
+
+  const handleClaimLegacy = async (e: React.FormEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (!recoveryCodeInput.trim()) return;
+    setRecoveryFeedback(null);
+    try {
+      const res = await claimLegacyOwnership(recoveryCodeInput.trim());
+      setRecoveryFeedback(res.message);
+      setLegacyClaimableCount(0);
+      setRecoveryCodeInput("");
+      syncProjectsWithBackend();
+      refreshFrameOverview();
+    } catch (err) {
+      setRecoveryFeedback(
+        err instanceof Error ? err.message : "Unable to verify recovery code."
+      );
+    }
+  };
+
   const handleSaveSettings = (updated: WorkspaceSettings) => {
     saveWorkspaceSettings(updated);
+    if (authUser) {
+      void persistUserSettings(updated as unknown as Record<string, unknown>).catch(() => {});
+    }
     setOutputModeOverride(null);
     setQualityOverride(null);
     setPreserveStepsOverride(null);
@@ -406,8 +510,27 @@ export function BoardVerseApp() {
     </div>
   );
 
+  if (!authChecked) {
+    return (
+      <div className="min-h-screen bg-[#040711] text-slate-200 flex items-center justify-center p-6 text-sm">
+        Checking BoardVerse AI authentication session...
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <AuthGate
+        backendConnection={backendConnection}
+        sessionNotice={authSessionNotice}
+        onAuthenticated={handleAuthenticated}
+        onRetryBackend={handleManualRetryBackend}
+      />
+    );
+  }
+
   return (
-    <div className="min-h-screen bg-transparent text-slate-100">
+    <div className="min-h-screen overflow-x-hidden bg-transparent text-slate-100">
       <Sidebar
         activeSection={activeSection}
         onSelectSection={setActiveSection}
@@ -419,7 +542,7 @@ export function BoardVerseApp() {
         onRetryBackend={handleManualRetryBackend}
       />
 
-      <div className="lg:pl-72 flex min-h-screen flex-col">
+      <div className="lg:pl-72 flex min-h-screen flex-col min-w-0">
         <Header
           activeSection={activeSection}
           onOpenMobileMenu={() => setMobileMenuOpen(true)}
@@ -427,6 +550,8 @@ export function BoardVerseApp() {
           settings={settings}
           backendConnection={backendConnection}
           onRetryBackend={handleManualRetryBackend}
+          currentUser={authUser}
+          onLogout={handleLogout}
         />
 
         <main className="mx-auto w-full max-w-7xl flex-1 px-4 py-6 sm:px-6 lg:px-8 space-y-6">
@@ -568,6 +693,46 @@ export function BoardVerseApp() {
                     </button>
                   )}
                 </div>
+
+                {backendConnection.status === "connected" && legacyClaimableCount > 0 && (
+                  <form
+                    onSubmit={handleClaimLegacy}
+                    className="flex flex-col gap-2 rounded-xl border border-blue-500/30 bg-blue-500/10 px-4 py-3 text-xs text-blue-100 sm:flex-row sm:items-center sm:justify-between"
+                  >
+                    <div className="flex items-start gap-2">
+                      <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-blue-300" />
+                      <div>
+                        <p className="font-semibold">
+                          {legacyClaimableCount} unassigned local lecture project(s) detected on disk
+                        </p>
+                        <p className="text-blue-200/80">
+                          Enter the server recovery code (<code className="text-blue-100">backend/outputs/.legacy_recovery.code</code>) to safely claim them to your account.
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={recoveryCodeInput}
+                        onChange={(e) => setRecoveryCodeInput(e.target.value)}
+                        placeholder="BV-XXXXXXXXXXXX"
+                        className="rounded-lg border border-blue-400/35 bg-slate-950/90 px-2.5 py-1.5 text-xs text-white placeholder:text-slate-500"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-500"
+                      >
+                        Claim Ownership
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {recoveryFeedback && (
+                  <div className="rounded-xl border border-slate-700 bg-slate-900/90 px-4 py-2 text-xs text-slate-200">
+                    {recoveryFeedback}
+                  </div>
+                )}
 
                 {backendConnection.status === "connected" && hiddenBackendUploadsCount > 0 && (
                 <div className="flex flex-col gap-2 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100 sm:flex-row sm:items-center sm:justify-between">

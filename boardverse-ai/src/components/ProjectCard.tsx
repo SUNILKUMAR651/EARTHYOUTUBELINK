@@ -40,12 +40,12 @@ import {
   cancelOcrProcessing,
   cancelPdfJob,
   detachYouTubeProjectVideo,
+  downloadPdfAuthenticated,
   ensurePdfReady,
   fetchYouTubeMetadata,
   generatePdfNotes,
   getFrameExtractionStatus,
   getOcrStatus,
-  getPdfDownloadUrl,
   getPdfStatus,
   getVideoMetadata,
   getVideoNotes,
@@ -457,6 +457,7 @@ export function ProjectCard({
             preserveIntermediateSteps: project.preserveIntermediateSteps,
             autoExtractFrames: true,
             autoRunOcr: autoRunOcrOnAssociate,
+            autoGeneratePdf: autoRunOcrOnAssociate,
           }
         );
         if (!assoc.upload) {
@@ -1042,13 +1043,13 @@ export function ProjectCard({
   const triggerDirectPdfFileDownload = useCallback(
     (videoId: string, pdfId: string, mode: OutputMode) => {
       if (typeof document === "undefined") return;
-      const a = document.createElement("a");
-      a.href = getPdfDownloadUrl(videoId, pdfId, mode);
-      a.download = `BoardVerse_Notes_${videoId.slice(0, 8)}_${mode}.pdf`;
-      a.style.display = "none";
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
+      void downloadPdfAuthenticated(videoId, pdfId, mode).catch((err) => {
+        setActionError(
+          err instanceof ApiError
+            ? err.message
+            : "Unable to download authenticated PDF."
+        );
+      });
     },
     []
   );

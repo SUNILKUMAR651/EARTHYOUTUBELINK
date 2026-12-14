@@ -1,6 +1,8 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile, status
 
 from app.config import Settings, get_settings
+from app.dependencies.auth import assert_video_access, require_authenticated_user
+from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.video_schema import (
     OutputModeEnum,
     ProcessingQualityEnum,
@@ -32,6 +34,7 @@ async def upload_video(
     auto_extract_frames: bool = Form(default=True),
     auto_run_ocr: bool = Form(default=False),
     auto_generate_pdf: bool = Form(default=False),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     service: VideoService = Depends(get_video_service),
 ) -> VideoUploadResponse:
     return await service.handle_upload(
@@ -43,18 +46,23 @@ async def upload_video(
         auto_extract_frames=auto_extract_frames,
         auto_run_ocr=auto_run_ocr,
         auto_generate_pdf=auto_generate_pdf,
+        owner_user_id=user.id if user else None,
     )
 
 
 @router.get(
     "/list",
     response_model=list[VideoMetadataResponse],
-    summary="List all uploaded videos stored on the backend",
+    summary="List uploaded videos owned by the authenticated user",
 )
 def list_uploaded_videos(
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     service: VideoService = Depends(get_video_service),
 ) -> list[VideoMetadataResponse]:
-    return service.list_videos()
+    return service.list_videos(
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
+    )
 
 
 @router.get(
@@ -64,8 +72,11 @@ def list_uploaded_videos(
 )
 def get_video_status(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: VideoService = Depends(get_video_service),
 ) -> VideoStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_status(video_id)
 
 
@@ -76,6 +87,9 @@ def get_video_status(
 )
 def get_video_metadata(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: VideoService = Depends(get_video_service),
 ) -> VideoMetadataResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_metadata(video_id)

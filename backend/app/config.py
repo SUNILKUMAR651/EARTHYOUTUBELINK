@@ -78,6 +78,22 @@ class Settings(BaseSettings):
     notes_min_free_disk_mb: int = 256
     notes_reconstruction_version: str = "8.3"
 
+    # Phase 9: Database, Authentication, Security & Resource Limits
+    database_url: str = ""
+    database_echo: bool = False
+    auth_required: bool = True
+    auth_secret_key: str = ""
+    auth_session_ttl_seconds: int = 86400
+    auth_cookie_name: str = "bv_session"
+    auth_cookie_secure: bool = False
+    auth_login_max_attempts: int = 5
+    auth_login_window_seconds: int = 60
+    api_rate_limit_requests: int = 300
+    api_rate_limit_window_seconds: int = 60
+    legacy_recovery_code: str = ""
+    max_video_duration_seconds: int = 14400
+    allow_private_media_urls: bool = False
+
     model_config = SettingsConfigDict(
         env_file=str(BACKEND_ROOT / ".env"),
         env_file_encoding="utf-8",
@@ -158,6 +174,46 @@ class Settings(BaseSettings):
         raw_path = Path(raw)
         path = raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve()
         return path if path.is_dir() else None
+
+    @property
+    def resolved_database_url(self) -> str:
+        raw = self.database_url.strip()
+        if raw:
+            return raw
+        db_file = (self.output_path / "boardverse.db").resolve()
+        return f"sqlite:///{db_file.as_posix()}"
+
+    @property
+    def resolved_auth_secret(self) -> str:
+        raw = self.auth_secret_key.strip()
+        if raw:
+            return raw
+        secret_file = (self.output_path / ".auth_secret.key").resolve()
+        if secret_file.is_file():
+            stored = secret_file.read_text(encoding="utf-8").strip()
+            if len(stored) >= 32:
+                return stored
+        import secrets
+
+        generated = secrets.token_urlsafe(48)
+        secret_file.write_text(generated, encoding="utf-8")
+        return generated
+
+    @property
+    def resolved_legacy_recovery_code(self) -> str:
+        raw = self.legacy_recovery_code.strip()
+        if raw:
+            return raw
+        code_file = (self.output_path / ".legacy_recovery.code").resolve()
+        if code_file.is_file():
+            stored = code_file.read_text(encoding="utf-8").strip()
+            if stored:
+                return stored
+        import secrets
+
+        generated = f"BV-{secrets.token_hex(6).upper()}"
+        code_file.write_text(generated, encoding="utf-8")
+        return generated
 
 
 @lru_cache

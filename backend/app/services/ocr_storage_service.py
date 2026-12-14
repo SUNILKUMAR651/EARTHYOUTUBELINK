@@ -201,9 +201,24 @@ class OCRStorageService:
         return img_path
 
     def save_status(self, status_obj: OCRJobStatusResponse) -> None:
+        payload = status_obj.model_dump(mode="json")
         self.atomic_write_json(
             self.status_path(status_obj.video_id),
-            status_obj.model_dump(mode="json"),
+            payload,
+        )
+        from app.db.job_tracker import sync_processing_job
+
+        sync_processing_job(
+            self.settings,
+            job_id=status_obj.ocr_run_id or f"ocr_{status_obj.video_id}",
+            job_type="ocr",
+            video_id=status_obj.video_id,
+            status_val=status_obj.status.value,
+            progress_percent=status_obj.progress_percent,
+            stage_label=status_obj.current_activity or status_obj.status.value,
+            error_message=status_obj.error_detail,
+            payload=payload,
+            project_id=status_obj.project_id,
         )
 
     def load_status(self, video_id: str) -> OCRJobStatusResponse | None:
@@ -455,13 +470,19 @@ class OCRStorageService:
         )
 
     def compute_overview_stats(
-        self, active_running_video_ids: set[str]
+        self,
+        active_running_video_ids: set[str],
+        allowed_video_ids: set[str] | None = None,
     ) -> OCROverviewStatsResponse:
         frame_storage = FrameStorageService(self.settings)
-        frame_overview = frame_storage.compute_overview_stats(set())
+        frame_overview = frame_storage.compute_overview_stats(set(), allowed_video_ids=allowed_video_ids)
 
         ocr_videos = 0
-        ocr_running = len(active_running_video_ids)
+        ocr_running = (
+            len(active_running_video_ids & allowed_video_ids)
+            if allowed_video_ids is not None
+            else len(active_running_video_ids)
+        )
         total_processed = 0
         successful = 0
         low_conf = 0
@@ -473,6 +494,8 @@ class OCRStorageService:
                 if not v_dir.is_dir():
                     continue
                 vid = v_dir.name
+                if allowed_video_ids is not None and vid not in allowed_video_ids:
+                    continue
                 summary, results = self.load_results(vid)
                 if summary and results:
                     ocr_videos += 1

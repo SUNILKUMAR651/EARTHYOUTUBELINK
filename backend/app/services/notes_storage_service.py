@@ -183,9 +183,24 @@ class NotesStorageService:
                 return None
 
     def save_reconstruction_status(self, status_obj: ReconstructionJobStatusResponse) -> None:
+        payload = status_obj.model_dump(mode="json")
         self.atomic_write_json(
             self.reconstruction_status_path(status_obj.video_id),
-            status_obj.model_dump(mode="json"),
+            payload,
+        )
+        from app.db.job_tracker import sync_processing_job
+
+        sync_processing_job(
+            self.settings,
+            job_id=status_obj.reconstruction_job_id or f"recon_{status_obj.video_id}",
+            job_type="reconstruction",
+            video_id=status_obj.video_id,
+            status_val=status_obj.status.value,
+            progress_percent=status_obj.progress_percent,
+            stage_label=status_obj.current_activity or status_obj.status.value,
+            error_message=status_obj.error_detail,
+            payload=payload,
+            project_id=status_obj.project_id,
         )
 
     def load_reconstruction_status(self, video_id: str) -> ReconstructionJobStatusResponse | None:
@@ -200,9 +215,24 @@ class NotesStorageService:
                 return None
 
     def save_pdf_status(self, status_obj: PDFJobStatusResponse) -> None:
+        payload = status_obj.model_dump(mode="json")
         self.atomic_write_json(
             self.pdf_status_path(status_obj.video_id),
-            status_obj.model_dump(mode="json"),
+            payload,
+        )
+        from app.db.job_tracker import sync_processing_job
+
+        sync_processing_job(
+            self.settings,
+            job_id=status_obj.pdf_job_id or f"pdf_{status_obj.video_id}",
+            job_type="pdf",
+            video_id=status_obj.video_id,
+            status_val=status_obj.status.value,
+            progress_percent=status_obj.progress_percent,
+            stage_label=status_obj.current_activity or status_obj.status.value,
+            error_message=status_obj.error_detail,
+            payload=payload,
+            project_id=status_obj.project_id,
         )
 
     def load_pdf_status(self, video_id: str) -> PDFJobStatusResponse | None:
@@ -297,7 +327,11 @@ class NotesStorageService:
             )
         return selected, path
 
-    def compute_overview(self, active_job_count: int = 0) -> NotesOverviewStatsResponse:
+    def compute_overview(
+        self,
+        active_job_count: int = 0,
+        allowed_video_ids: set[str] | None = None,
+    ) -> NotesOverviewStatsResponse:
         if not self.base_dir.exists():
             return NotesOverviewStatsResponse(pdf_jobs_running=active_job_count)
 
@@ -312,6 +346,8 @@ class NotesStorageService:
             if not sub.is_dir():
                 continue
             vid = sub.name
+            if allowed_video_ids is not None and vid not in allowed_video_ids:
+                continue
             rec = self.load_reconstruction(vid)
             if rec:
                 reconstructed_videos += 1

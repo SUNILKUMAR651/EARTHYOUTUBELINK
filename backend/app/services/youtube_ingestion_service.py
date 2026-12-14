@@ -70,8 +70,16 @@ class YouTubeIngestionService:
             fallback_method="associate_local_video",
         )
 
-    def _find_project(self, project_id: str) -> ProjectDraftSchema:
-        projects = self.project_service.list_projects()
+    def _find_project(
+        self,
+        project_id: str,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> ProjectDraftSchema:
+        projects = self.project_service.list_projects(
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
         match = next((p for p in projects if p.id == project_id), None)
         if match is None:
             raise HTTPException(
@@ -139,14 +147,24 @@ class YouTubeIngestionService:
         if upload_res.frame_extraction_run_id:
             proj.frameExtractionRunId = upload_res.frame_extraction_run_id
         # Strictly preserve proj.id, proj.youtubeUrl, proj.youtubeVideoId, and proj.youtubeMetadata
-        return self.project_service.upsert_project(proj)
+        return self.project_service.upsert_project(
+            proj,
+            owner_user_id=proj.ownerUserId,
+            enforce_owner=bool(proj.ownerUserId),
+        )
 
     def start_authorized_ingestion(
         self,
         project_id: str,
         background_tasks: BackgroundTasks | None = None,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
     ) -> YouTubeIngestionResponse:
-        proj = self._find_project(project_id)
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
 
         if proj.backendVideoId:
             raise HTTPException(
@@ -181,6 +199,9 @@ class YouTubeIngestionService:
             background_tasks=background_tasks,
             preserve_intermediate_steps=proj.preserveIntermediateSteps,
             auto_extract_frames=True,
+            auto_run_ocr=True,
+            auto_generate_pdf=True,
+            owner_user_id=owner_user_id or proj.ownerUserId,
         )
         updated_proj = self._link_upload_to_project(
             proj=proj,
@@ -217,9 +238,16 @@ class YouTubeIngestionService:
         preserve_intermediate_steps: bool | None = None,
         auto_extract_frames: bool = True,
         auto_run_ocr: bool = False,
+        auto_generate_pdf: bool = False,
         background_tasks: BackgroundTasks | None = None,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
     ) -> YouTubeIngestionResponse:
-        proj = self._find_project(project_id)
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
 
         # Prevent duplicate extraction/OCR runs if a pipeline job is already active on linked video
         if proj.backendVideoId:
@@ -258,6 +286,8 @@ class YouTubeIngestionService:
             preserve_intermediate_steps=effective_preserve,
             auto_extract_frames=auto_extract_frames,
             auto_run_ocr=auto_run_ocr,
+            auto_generate_pdf=auto_generate_pdf,
+            owner_user_id=owner_user_id or proj.ownerUserId,
         )
         updated_proj = self._link_upload_to_project(
             proj=proj,
@@ -297,9 +327,16 @@ class YouTubeIngestionService:
         media_url: str,
         auto_extract_frames: bool = True,
         auto_run_ocr: bool = False,
+        auto_generate_pdf: bool = False,
         background_tasks: BackgroundTasks | None = None,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
     ) -> YouTubeIngestionResponse:
-        proj = self._find_project(project_id)
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
         if proj.backendVideoId:
             existing_job = FrameJobService(self.settings).get_status(proj.backendVideoId)
             if existing_job.status in ACTIVE_JOB_STATUSES:
@@ -315,6 +352,8 @@ class YouTubeIngestionService:
             preserve_intermediate_steps=proj.preserveIntermediateSteps,
             auto_extract_frames=auto_extract_frames,
             auto_run_ocr=auto_run_ocr,
+            auto_generate_pdf=auto_generate_pdf,
+            owner_user_id=owner_user_id or proj.ownerUserId,
         )
         updated_proj = self._link_upload_to_project(
             proj=proj,
@@ -344,9 +383,15 @@ class YouTubeIngestionService:
         project_id: str,
         request: YouTubeProcessRequest,
         background_tasks: BackgroundTasks | None = None,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
     ) -> YouTubeProjectStatusResponse:
         """Unified idempotent trigger/retry for a YouTube project across Phase 3 -> 4 -> 5/5.1 OCR."""
-        proj = self._find_project(project_id)
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
 
         if not proj.backendVideoId:
             yt_id = proj.youtubeVideoId or (
@@ -354,9 +399,16 @@ class YouTubeIngestionService:
             )
             if self._find_authorized_media_file(yt_id) is not None:
                 self.start_authorized_ingestion(
-                    project_id=project_id, background_tasks=background_tasks
+                    project_id=project_id,
+                    background_tasks=background_tasks,
+                    owner_user_id=owner_user_id,
+                    enforce_owner=enforce_owner,
                 )
-                return self.get_project_status(project_id)
+                return self.get_project_status(
+                    project_id,
+                    owner_user_id=owner_user_id,
+                    enforce_owner=enforce_owner,
+                )
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail=(
@@ -452,8 +504,17 @@ class YouTubeIngestionService:
             return "Frame Extraction Completed"
         return "Video Preparing"
 
-    def get_project_status(self, project_id: str) -> YouTubeProjectStatusResponse:
-        proj = self._find_project(project_id)
+    def get_project_status(
+        self,
+        project_id: str,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> YouTubeProjectStatusResponse:
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
         caps = self.get_capabilities()
         yt_id = proj.youtubeVideoId or (
             proj.youtubeMetadata.video_id if proj.youtubeMetadata else None

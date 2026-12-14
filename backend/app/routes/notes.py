@@ -2,6 +2,13 @@ from fastapi import APIRouter, Depends, Query, status
 from fastapi.responses import FileResponse
 
 from app.config import Settings, get_settings
+from app.dependencies.auth import (
+    assert_project_access,
+    assert_video_access,
+    get_user_video_ids,
+    require_authenticated_user,
+)
+from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.notes_schema import (
     CoverageAssociateFrameRequest,
     FrameEvidenceResponse,
@@ -49,9 +56,12 @@ def get_notes_editor_service(settings: Settings = Depends(get_settings)) -> Note
     summary="Aggregate Phase 6 board reconstruction & PDF statistics",
 )
 def get_notes_overview(
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> NotesOverviewStatsResponse:
-    return service.get_overview()
+    allowed_ids = get_user_video_ids(settings, user)
+    return service.get_overview(allowed_video_ids=allowed_ids)
 
 
 @router.get(
@@ -61,9 +71,13 @@ def get_notes_overview(
 )
 def get_project_pdf_status(
     project_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_project_access(settings, user, project_id)
     video_id = service.resolve_project_to_video(project_id)
+    assert_video_access(settings, user, video_id)
     return service.get_pdf_status(video_id)
 
 
@@ -76,9 +90,13 @@ def get_project_pdf_status(
 def reconstruct_project_notes(
     project_id: str,
     req: ReconstructionStartRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructionJobStatusResponse:
+    assert_project_access(settings, user, project_id)
     video_id = service.resolve_project_to_video(project_id)
+    assert_video_access(settings, user, video_id)
     body = req or ReconstructionStartRequest(project_id=project_id)
     if not body.project_id:
         body.project_id = project_id
@@ -94,9 +112,13 @@ def reconstruct_project_notes(
 def generate_project_pdf(
     project_id: str,
     req: PDFGenerationRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_project_access(settings, user, project_id)
     video_id = service.resolve_project_to_video(project_id)
+    assert_video_access(settings, user, video_id)
     body = req or PDFGenerationRequest(project_id=project_id)
     if not body.project_id:
         body.project_id = project_id
@@ -110,8 +132,11 @@ def generate_project_pdf(
 )
 def get_notes(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesService = Depends(get_notes_service),
 ) -> NotesResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_notes(video_id)
 
 
@@ -124,8 +149,11 @@ def get_notes(
 def start_reconstruction(
     video_id: str,
     req: ReconstructionStartRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.start_reconstruction(video_id, req)
 
 
@@ -136,8 +164,11 @@ def start_reconstruction(
 )
 def get_reconstruction_status(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_reconstruction_status(video_id)
 
 
@@ -148,8 +179,11 @@ def get_reconstruction_status(
 )
 def cancel_reconstruction_job(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.cancel_reconstruction_job(video_id)
 
 
@@ -161,8 +195,11 @@ def cancel_reconstruction_job(
 )
 def retry_reconstruction_job(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructionJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.retry_reconstruction_job(video_id)
 
 
@@ -174,8 +211,11 @@ def retry_reconstruction_job(
 def get_reconstructed_notes(
     video_id: str,
     review_only: bool = Query(default=False),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> ReconstructedNotesResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_reconstructed_notes(video_id, review_only=review_only)
 
 
@@ -186,8 +226,11 @@ def get_reconstructed_notes(
 )
 def get_notes_editor_workspace(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorWorkspaceResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_workspace(video_id)
 
 
@@ -199,8 +242,11 @@ def get_notes_editor_workspace(
 def update_notes_title(
     video_id: str,
     req: NotesTitleUpdateRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.update_title(video_id, req)
 
 
@@ -213,8 +259,11 @@ def update_notes_title(
 def create_notes_block(
     video_id: str,
     req: NotesBlockCreateRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.create_block(video_id, req)
 
 
@@ -226,8 +275,11 @@ def create_notes_block(
 def reorder_notes_blocks(
     video_id: str,
     req: NotesBlockReorderRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.reorder_blocks(video_id, req)
 
 
@@ -239,8 +291,11 @@ def reorder_notes_blocks(
 def bulk_verify_notes_blocks(
     video_id: str,
     req: NotesBulkVerifyRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.bulk_verify(video_id, req or NotesBulkVerifyRequest())
 
 
@@ -253,8 +308,11 @@ def update_notes_block(
     video_id: str,
     block_id: str,
     req: NotesBlockUpdateRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.update_block(video_id, block_id, req)
 
 
@@ -266,8 +324,11 @@ def update_notes_block(
 def restore_notes_block(
     video_id: str,
     block_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.restore_block(video_id, block_id)
 
 
@@ -279,8 +340,11 @@ def restore_notes_block(
 def delete_notes_block(
     video_id: str,
     block_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.delete_block(video_id, block_id)
 
 
@@ -292,8 +356,11 @@ def delete_notes_block(
 def get_frame_evidence(
     video_id: str,
     frame_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> FrameEvidenceResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_frame_evidence(video_id, frame_id)
 
 
@@ -304,9 +371,11 @@ def get_frame_evidence(
 def get_clean_board_image(
     video_id: str,
     frame_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
 ) -> FileResponse:
     safe_vid = validate_video_id(video_id)
+    assert_video_access(settings, user, safe_vid)
     storage = NotesStorageService(settings)
     safe_fid = storage.validate_id(frame_id, "frame_id")
     clean_path = storage.clean_board_path(safe_vid, safe_fid, create=False)
@@ -337,8 +406,11 @@ def get_clean_board_image(
 def associate_coverage_frame(
     video_id: str,
     req: CoverageAssociateFrameRequest,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesEditorService = Depends(get_notes_editor_service),
 ) -> NotesEditorMutationResponse:
+    assert_video_access(settings, user, video_id)
     return service.associate_coverage_frame(video_id, req)
 
 
@@ -350,8 +422,11 @@ def associate_coverage_frame(
 def ensure_pdf_ready(
     video_id: str,
     req: PDFGenerationRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.ensure_pdf_ready(video_id, req)
 
 
@@ -364,8 +439,11 @@ def ensure_pdf_ready(
 def generate_pdf(
     video_id: str,
     req: PDFGenerationRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.start_pdf_generation(video_id, req)
 
 
@@ -378,8 +456,11 @@ def generate_pdf(
 def regenerate_pdf(
     video_id: str,
     req: PDFGenerationRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     body = req or PDFGenerationRequest()
     body.force_regenerate = True
     return service.start_pdf_generation(video_id, body)
@@ -392,8 +473,11 @@ def regenerate_pdf(
 )
 def get_pdf_status(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_pdf_status(video_id)
 
 
@@ -404,8 +488,11 @@ def get_pdf_status(
 )
 def get_pdf_history(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFHistoryResponse:
+    assert_video_access(settings, user, video_id)
     return service.get_pdf_history(video_id)
 
 
@@ -416,8 +503,11 @@ def get_pdf_history(
 )
 def cancel_pdf_job(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.cancel_pdf_job(video_id)
 
 
@@ -429,8 +519,11 @@ def cancel_pdf_job(
 )
 def retry_pdf_job(
     video_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: NotesJobService = Depends(get_notes_job_service),
 ) -> PDFJobStatusResponse:
+    assert_video_access(settings, user, video_id)
     return service.retry_pdf_job(video_id)
 
 
@@ -442,8 +535,10 @@ def preview_pdf(
     video_id: str,
     pdf_id: str | None = Query(default=None),
     mode: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
 ) -> FileResponse:
+    assert_video_access(settings, user, video_id)
     storage = NotesStorageService(settings)
     item, pdf_path = storage.resolve_existing_pdf(video_id, pdf_id=pdf_id, output_mode=mode)
     return FileResponse(
@@ -465,8 +560,10 @@ def download_pdf(
     video_id: str,
     pdf_id: str | None = Query(default=None),
     mode: str | None = Query(default=None),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
     settings: Settings = Depends(get_settings),
 ) -> FileResponse:
+    assert_video_access(settings, user, video_id)
     storage = NotesStorageService(settings)
     item, pdf_path = storage.resolve_existing_pdf(video_id, pdf_id=pdf_id, output_mode=mode)
     filename = f"BoardVerse_Notes_{item.video_id[:8]}_{item.output_mode.value}.pdf"

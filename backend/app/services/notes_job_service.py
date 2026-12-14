@@ -930,11 +930,17 @@ class NotesJobService:
             items=valid_items,
         )
 
-    def get_overview(self) -> NotesOverviewStatsResponse:
+    def get_overview(self, allowed_video_ids: set[str] | None = None) -> NotesOverviewStatsResponse:
         with _JOB_LOCK:
             _prune_stale_futures_locked()
-            running = len(_ACTIVE_FUTURES)
-        return self.notes_storage.compute_overview(active_job_count=running)
+            if allowed_video_ids is not None:
+                running = sum(1 for k in _ACTIVE_FUTURES if k.split(":", 1)[0] in allowed_video_ids)
+            else:
+                running = len(_ACTIVE_FUTURES)
+        return self.notes_storage.compute_overview(
+            active_job_count=running,
+            allowed_video_ids=allowed_video_ids,
+        )
 
     def get_notes_summary_response(self, video_id: str) -> NotesResponse:
         safe_vid = validate_video_id(video_id)

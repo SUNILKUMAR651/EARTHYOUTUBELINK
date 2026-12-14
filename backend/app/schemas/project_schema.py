@@ -21,6 +21,7 @@ class SelectedFileSchema(BaseModel):
 
 class ProjectDraftSchema(BaseModel):
     id: str
+    ownerUserId: str | None = None
     title: str
     subject: str = ""
     sourceType: str = Field(..., description="file | youtube")

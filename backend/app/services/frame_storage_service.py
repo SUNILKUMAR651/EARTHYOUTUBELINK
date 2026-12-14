@@ -177,7 +177,21 @@ class FrameStorageService:
 
     def save_status(self, status_obj: ExtractionJobStatusResponse) -> None:
         target = self.status_path(status_obj.video_id)
-        self.atomic_write_json(target, status_obj.model_dump(mode="json"))
+        payload = status_obj.model_dump(mode="json")
+        self.atomic_write_json(target, payload)
+        from app.db.job_tracker import sync_processing_job
+
+        sync_processing_job(
+            self.settings,
+            job_id=status_obj.extraction_run_id or f"frames_{status_obj.video_id}",
+            job_type="frame_extraction",
+            video_id=status_obj.video_id,
+            status_val=status_obj.status.value,
+            progress_percent=status_obj.progress_percent,
+            stage_label=status_obj.current_activity or status_obj.status.value,
+            error_message=status_obj.error_detail,
+            payload=payload,
+        )
 
     def load_status(self, video_id: str) -> ExtractionJobStatusResponse | None:
         target = self.status_path(video_id)
@@ -365,11 +379,18 @@ class FrameStorageService:
             needs_review_frame_ids=low_q_ids,
         )
 
-    def compute_overview_stats(self, active_running_video_ids: set[str]) -> FrameOverviewStatsResponse:
+    def compute_overview_stats(
+        self,
+        active_running_video_ids: set[str],
+        allowed_video_ids: set[str] | None = None,
+    ) -> FrameOverviewStatsResponse:
         videos_prepared = 0
         for meta_file in self.settings.upload_path.glob("*.meta.json"):
             try:
                 raw = json.loads(meta_file.read_text(encoding="utf-8"))
+                vid_meta = str(raw.get("video_id") or "")
+                if allowed_video_ids is not None and vid_meta not in allowed_video_ids:
+                    continue
                 if raw.get("processing_status") == "preparation_completed":
                     videos_prepared += 1
             except Exception:
@@ -386,6 +407,8 @@ class FrameStorageService:
                 if not v_dir.is_dir():
                     continue
                 vid = v_dir.name
+                if allowed_video_ids is not None and vid not in allowed_video_ids:
+                    continue
                 status_obj = self.load_status(vid)
                 if status_obj:
                     if vid in active_running_video_ids or status_obj.status in {

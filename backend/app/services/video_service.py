@@ -11,6 +11,9 @@ from uuid import uuid4
 from fastapi import BackgroundTasks, HTTPException, UploadFile, status
 
 from app.config import Settings
+from app.db.database import session_scope
+from app.db.migrations import ensure_database_initialized
+from app.db.models import VideoRecord
 from app.schemas.video_schema import (
     OutputModeEnum,
     ProcessingQualityEnum,
@@ -26,6 +29,7 @@ from app.utils.file_utils import (
     save_upload_file_chunked,
     validate_video_id,
 )
+from app.utils.security_utils import validate_public_http_url
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,7 @@ class VideoService:
         auto_extract_frames: bool = True,
         auto_run_ocr: bool | None = None,
         auto_generate_pdf: bool = False,
+        owner_user_id: str | None = None,
     ) -> VideoUploadResponse:
         (
             video_id,
@@ -153,6 +158,7 @@ class VideoService:
             auto_extract_frames=auto_extract_frames,
             auto_run_ocr=auto_run_ocr,
             auto_generate_pdf=auto_generate_pdf,
+            owner_user_id=owner_user_id,
         )
 
     def ingest_local_source_path(
@@ -165,6 +171,8 @@ class VideoService:
         preserve_intermediate_steps: bool = True,
         auto_extract_frames: bool = True,
         auto_run_ocr: bool | None = None,
+        auto_generate_pdf: bool = False,
+        owner_user_id: str | None = None,
     ) -> VideoUploadResponse:
         """
         Copy a verified authorized local video file into managed upload storage and
@@ -216,6 +224,8 @@ class VideoService:
             preserve_intermediate_steps=preserve_intermediate_steps,
             auto_extract_frames=auto_extract_frames,
             auto_run_ocr=auto_run_ocr,
+            auto_generate_pdf=auto_generate_pdf,
+            owner_user_id=owner_user_id,
         )
 
     def ingest_authorized_direct_media_url(
@@ -227,18 +237,18 @@ class VideoService:
         preserve_intermediate_steps: bool = True,
         auto_extract_frames: bool = True,
         auto_run_ocr: bool | None = None,
+        auto_generate_pdf: bool = False,
+        owner_user_id: str | None = None,
     ) -> VideoUploadResponse:
         """
         Download a strictly authorized, non-DRM direct HTTP/HTTPS media file URL (.mp4/.mov/.webm/.mkv/.avi)
-        into managed upload storage without scraping or bypassing YouTube platform restrictions.
+        into managed upload storage without scraping, SSRF, or bypassing YouTube platform restrictions.
         """
-        raw = media_url.strip()
+        raw = validate_public_http_url(
+            media_url,
+            allow_private=bool(self.settings.allow_private_media_urls),
+        )
         parsed = urllib.parse.urlparse(raw)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Authorized media URL must use http:// or https://.",
-            )
         host = (parsed.hostname or "").lower().removeprefix("www.")
         blocked_hosts = {
             "youtube.com",
@@ -258,6 +268,26 @@ class VideoService:
                 ),
             )
 
+        class _SafeSSRFRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def __init__(self, allow_private_urls: bool) -> None:
+                super().__init__()
+                self.allow_private_urls = allow_private_urls
+
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                abs_target = urllib.parse.urljoin(req.full_url, newurl)
+                validate_public_http_url(abs_target, allow_private=self.allow_private_urls)
+                t_host = (urllib.parse.urlparse(abs_target).hostname or "").lower().removeprefix("www.")
+                if t_host in blocked_hosts or any(t_host.endswith(f".{bh}") for bh in blocked_hosts):
+                    raise HTTPException(
+                        status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                        detail="Redirects to YouTube video pages or private networks are blocked.",
+                    )
+                return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+        opener = urllib.request.build_opener(
+            _SafeSSRFRedirectHandler(bool(self.settings.allow_private_media_urls))
+        )
+
         url_name = Path(parsed.path).name or "authorized_lecture.mp4"
         ext = Path(url_name).suffix.lower()
         video_id = str(uuid4())
@@ -272,7 +302,7 @@ class VideoService:
                 headers={"User-Agent": "BoardVerseAI/1.0"},
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=30) as resp:
+            with opener.open(req, timeout=30) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
                 if ctype.startswith("text/html"):
                     raise HTTPException(
@@ -348,7 +378,45 @@ class VideoService:
             preserve_intermediate_steps=preserve_intermediate_steps,
             auto_extract_frames=auto_extract_frames,
             auto_run_ocr=auto_run_ocr,
+            auto_generate_pdf=auto_generate_pdf,
+            owner_user_id=owner_user_id,
         )
+
+    def _sync_video_db(self, metadata_record: dict) -> None:
+        try:
+            ensure_database_initialized(self.settings)
+            vid = str(metadata_record["video_id"])
+            stored = str(metadata_record.get("stored_filename") or f"{vid}.mp4")
+            with session_scope(self.settings) as db:
+                rec = db.get(VideoRecord, vid)
+                serialized = json.dumps(metadata_record)
+                if rec is None:
+                    db.add(
+                        VideoRecord(
+                            video_id=vid,
+                            owner_user_id=metadata_record.get("owner_user_id"),
+                            project_id=metadata_record.get("project_id"),
+                            original_filename=str(metadata_record.get("original_filename") or stored),
+                            stored_filename=stored,
+                            portable_rel_path=f"uploads/{stored}",
+                            duration_seconds=float(metadata_record.get("duration_seconds") or 0.0),
+                            width=int(metadata_record.get("width") or 0),
+                            height=int(metadata_record.get("height") or 0),
+                            file_size_bytes=int(metadata_record.get("file_size_bytes") or 0),
+                            processing_status=str(metadata_record.get("processing_status") or "uploaded"),
+                            metadata_json=serialized,
+                        )
+                    )
+                else:
+                    if metadata_record.get("owner_user_id"):
+                        rec.owner_user_id = metadata_record.get("owner_user_id")
+                    rec.duration_seconds = float(metadata_record.get("duration_seconds") or rec.duration_seconds)
+                    rec.width = int(metadata_record.get("width") or rec.width)
+                    rec.height = int(metadata_record.get("height") or rec.height)
+                    rec.processing_status = str(metadata_record.get("processing_status") or rec.processing_status)
+                    rec.metadata_json = serialized
+        except Exception:
+            pass
 
     def _finalize_saved_video(
         self,
@@ -365,11 +433,13 @@ class VideoService:
         auto_extract_frames: bool = True,
         auto_run_ocr: bool | None = None,
         auto_generate_pdf: bool = False,
+        owner_user_id: str | None = None,
     ) -> VideoUploadResponse:
         uploaded_at = datetime.now(timezone.utc)
 
         metadata_record: dict = {
             "video_id": video_id,
+            "owner_user_id": owner_user_id,
             "original_filename": original_filename,
             "stored_filename": stored_filename,
             "content_type": mime_type,
@@ -389,6 +459,17 @@ class VideoService:
 
         try:
             probe_meta = self.ffmpeg_service.extract_and_validate_metadata(video_path)
+            if (
+                self.settings.max_video_duration_seconds > 0
+                and probe_meta.duration_seconds > self.settings.max_video_duration_seconds
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=(
+                        f"Video duration ({probe_meta.duration_seconds:.0f}s) exceeds configured limit "
+                        f"({self.settings.max_video_duration_seconds}s)."
+                    ),
+                )
         except HTTPException:
             # Remove unreadable/invalid binary and mark metadata cleanup cleanly
             if video_path.exists():
@@ -416,6 +497,7 @@ class VideoService:
             }
         )
         self._write_metadata_file(video_id, metadata_record)
+        self._sync_video_db(metadata_record)
 
         if background_tasks is not None:
             background_tasks.add_task(self.run_preparation, video_id)
@@ -669,12 +751,18 @@ class VideoService:
             )
         return metadata_response
 
-    def list_videos(self) -> list[VideoMetadataResponse]:
-        """List all uploaded videos with valid metadata sorted newest first."""
+    def list_videos(
+        self,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> list[VideoMetadataResponse]:
+        """List uploaded videos with valid metadata sorted newest first, scoped by owner when enforced."""
         items: list[VideoMetadataResponse] = []
         for meta_file in self.settings.upload_path.glob("*.meta.json"):
             try:
                 data = json.loads(meta_file.read_text(encoding="utf-8"))
+                if enforce_owner and data.get("owner_user_id") != owner_user_id:
+                    continue
                 stored_filename = data.get("stored_filename")
                 if not stored_filename:
                     continue

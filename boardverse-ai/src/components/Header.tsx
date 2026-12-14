@@ -1,8 +1,8 @@
 "use client";
 
-import { Menu, Plus, ShieldCheck } from "lucide-react";
+import { LogOut, Menu, Plus, ShieldCheck } from "lucide-react";
 import { NAV_ITEMS } from "@/lib/constants";
-import type { BackendConnectionState } from "@/lib/api";
+import type { AuthUserProfile, BackendConnectionState } from "@/lib/api";
 import type { NavSectionId, WorkspaceSettings } from "@/types/project";
 
 interface HeaderProps {
@@ -12,6 +12,8 @@ interface HeaderProps {
   settings: WorkspaceSettings;
   backendConnection: BackendConnectionState;
   onRetryBackend: () => void;
+  currentUser?: AuthUserProfile | null;
+  onLogout?: () => void;
 }
 
 export function Header({
@@ -21,6 +23,8 @@ export function Header({
   settings,
   backendConnection,
   onRetryBackend,
+  currentUser,
+  onLogout,
 }: HeaderProps) {
   const currentNav =
     NAV_ITEMS.find((item) => item.id === activeSection) ?? NAV_ITEMS[0];
@@ -85,8 +89,20 @@ export function Header({
 
           <div className="hidden md:flex items-center gap-1.5 rounded-full border border-blue-500/25 bg-blue-500/10 px-3 py-1.5 text-xs font-medium text-blue-200">
             <ShieldCheck className="h-3.5 w-3.5 text-blue-400" />
-            <span>{settings.workspaceName}</span>
+            <span>{currentUser?.full_name || settings.workspaceName}</span>
           </div>
+
+          {currentUser && onLogout && (
+            <button
+              type="button"
+              onClick={onLogout}
+              title={`Signed in as ${currentUser.email} — Sign Out`}
+              className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900/90 px-2.5 py-2 text-xs font-medium text-slate-300 hover:border-rose-500/40 hover:text-rose-200 transition-colors"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+              <span className="hidden sm:inline">Sign Out</span>
+            </button>
+          )}
 
           {activeSection !== "new-project" && (
             <button

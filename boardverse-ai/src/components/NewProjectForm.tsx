@@ -26,10 +26,10 @@ import { YouTubeUrlInput } from "@/components/YouTubeUrlInput";
 import {
   ApiError,
   cancelFrameExtraction,
+  downloadPdfAuthenticated,
   fetchYouTubeMetadata,
   getFrameExtractionStatus,
   getOcrStatus,
-  getPdfDownloadUrl,
   getPdfStatus,
   getVideoMetadata,
   getVideoProcessingStatus,
@@ -925,18 +925,22 @@ export function NewProjectForm({
                       </button>
                     )}
                     {livePdfJob?.pdf_ready && livePdfJob.latest_pdf && (
-                      <a
-                        href={getPdfDownloadUrl(
-                          uploadResult.video_id,
-                          livePdfJob.latest_pdf.pdf_job_id,
-                          livePdfJob.latest_pdf.output_mode
-                        )}
-                        download
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const latest = livePdfJob.latest_pdf;
+                          if (!latest) return;
+                          void downloadPdfAuthenticated(
+                            uploadResult.video_id,
+                            latest.pdf_job_id,
+                            latest.output_mode
+                          ).catch(() => {});
+                        }}
                         className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/25 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500/35 transition-colors"
                       >
                         <Download className="h-3.5 w-3.5" />
                         <span>Download Complete PDF ({livePdfJob.latest_pdf.output_mode})</span>
-                      </a>
+                      </button>
                     )}
                   </>
                 )}

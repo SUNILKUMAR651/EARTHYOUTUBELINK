@@ -37,6 +37,65 @@ import type {
 } from "@/types/project";
 
 const DEFAULT_API_BASE_URL = "http://localhost:8000/api/v1";
+const AUTH_TOKEN_STORAGE_KEY = "boardverse_auth_token_v1";
+
+export function getAuthToken(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    return raw && raw.trim().length > 0 ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setAuthToken(token: string): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage quota issues cleanly
+  }
+}
+
+export function clearAuthToken(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage issues cleanly
+  }
+}
+
+export function getAuthFetchInit(init: RequestInit = {}): RequestInit {
+  const token = getAuthToken();
+  const headers = new Headers(init.headers ?? undefined);
+  if (token && !headers.has("Authorization")) {
+    headers.set("Authorization", `Bearer ${token}`);
+  }
+  return {
+    ...init,
+    credentials: "include",
+    headers,
+  };
+}
+
+export interface AuthUserProfile {
+  id: string;
+  email: string;
+  full_name: string;
+  role: string;
+  is_active: boolean;
+  created_at: string;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUserProfile;
+  access_token: string;
+  token_type: string;
+  expires_at: string;
+  legacy_claimable_count: number;
+}
 
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
@@ -224,10 +283,11 @@ async function requestJson<T>(
   }
 
   const fetchAndParse = async (targetUrl: string): Promise<T> => {
-    const response = await fetch(targetUrl, {
+    const authInit = getAuthFetchInit({
       ...init,
       signal: controller.signal,
     });
+    const response = await fetch(targetUrl, authInit);
 
     const contentType = response.headers.get("content-type") ?? "";
     const payload = contentType.includes("application/json")
@@ -235,6 +295,15 @@ async function requestJson<T>(
       : null;
 
     if (!response.ok) {
+      if (
+        response.status === 401 &&
+        typeof window !== "undefined" &&
+        !path.startsWith("/auth/login") &&
+        !path.startsWith("/auth/register")
+      ) {
+        clearAuthToken();
+        window.dispatchEvent(new CustomEvent("boardverse:auth-expired"));
+      }
       throw new ApiError(
         extractErrorMessage(payload, response.status),
         response.status,
@@ -322,6 +391,11 @@ function sendMultipartWithProgress<T>(
     const attemptSend = (url: string, allowIpv4Fallback: boolean) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url);
+      xhr.withCredentials = true;
+      const token = getAuthToken();
+      if (token) {
+        xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+      }
       xhr.timeout = 180000;
 
       xhr.upload.onprogress = (event) => {
@@ -599,6 +673,7 @@ export function associateLocalVideoToYouTubeProject(
     preserveIntermediateSteps?: boolean;
     autoExtractFrames?: boolean;
     autoRunOcr?: boolean;
+    autoGeneratePdf?: boolean;
   }
 ): Promise<YouTubeIngestionResponse> {
   const formData = new FormData();
@@ -616,6 +691,10 @@ export function associateLocalVideoToYouTubeProject(
   formData.append(
     "auto_run_ocr",
     String(options?.autoRunOcr ?? false)
+  );
+  formData.append(
+    "auto_generate_pdf",
+    String(options?.autoGeneratePdf ?? options?.autoRunOcr ?? false)
   );
   return sendMultipartWithProgress<YouTubeIngestionResponse>(
     `/youtube/projects/${encodeURIComponent(projectId)}/associate-video`,
@@ -1164,6 +1243,178 @@ export function getPdfDownloadUrl(
   if (mode) params.set("mode", mode);
   const q = params.toString();
   return `/api/v1/notes/${encodeURIComponent(videoId)}/pdf/download${q ? `?${q}` : ""}`;
+}
+
+export async function downloadPdfAuthenticated(
+  videoId: string,
+  pdfId?: string | null,
+  mode?: OutputMode
+): Promise<void> {
+  const relUrl = getPdfDownloadUrl(videoId, pdfId, mode);
+  const candidates = [relUrl, resolveBackendAssetUrl(relUrl)];
+  let lastErr: Error | null = null;
+  for (const target of candidates) {
+    try {
+      const res = await fetch(
+        target,
+        getAuthFetchInit({ method: "GET", cache: "no-store" })
+      );
+      if (!res.ok) {
+        let detail = `Failed to download PDF (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { detail?: string };
+          if (payload?.detail) detail = payload.detail;
+        } catch {
+          // Ignore non-JSON body
+        }
+        throw new ApiError(detail, res.status);
+      }
+      const blob = await res.blob();
+      if (blob.size < 128) {
+        throw new ApiError("Downloaded PDF response was empty or incomplete.", 422);
+      }
+      const objUrl = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = objUrl;
+      a.download = `BoardVerse_Notes_${videoId.slice(0, 8)}_${mode ?? "hybrid"}.pdf`;
+      a.style.display = "none";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(objUrl), 15000);
+      return;
+    } catch (err) {
+      if (err instanceof ApiError && err.statusCode > 0) {
+        throw err;
+      }
+      lastErr = err instanceof Error ? err : new Error("PDF download failed");
+    }
+  }
+  throw lastErr ?? new ApiError("Unable to download PDF.", 0);
+}
+
+export async function openPdfPreviewTabAuthenticated(
+  videoId: string,
+  pdfId?: string | null,
+  mode?: OutputMode
+): Promise<void> {
+  const relUrl = getPdfPreviewUrl(videoId, pdfId, mode);
+  const candidates = [relUrl, resolveBackendAssetUrl(relUrl)];
+  for (const target of candidates) {
+    try {
+      const res = await fetch(
+        target,
+        getAuthFetchInit({ method: "GET", cache: "no-store" })
+      );
+      if (!res.ok) {
+        let detail = `Failed to open PDF preview (HTTP ${res.status}).`;
+        try {
+          const payload = (await res.json()) as { detail?: string };
+          if (payload?.detail) detail = payload.detail;
+        } catch {
+          // Ignore
+        }
+        throw new ApiError(detail, res.status);
+      }
+      const blob = await res.blob();
+      const objUrl = URL.createObjectURL(blob);
+      window.open(objUrl, "_blank", "noopener,noreferrer");
+      setTimeout(() => URL.revokeObjectURL(objUrl), 60000);
+      return;
+    } catch (err) {
+      if (err instanceof ApiError && err.statusCode > 0) {
+        throw err;
+      }
+    }
+  }
+  throw new ApiError("Unable to open PDF preview tab.", 0);
+}
+
+export async function registerAccount(payload: {
+  email: string;
+  password: string;
+  full_name?: string;
+}): Promise<AuthSessionResponse> {
+  const res = await requestJson<AuthSessionResponse>(
+    "/auth/register",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    10000
+  );
+  setAuthToken(res.access_token);
+  return res;
+}
+
+export async function loginAccount(payload: {
+  email: string;
+  password: string;
+}): Promise<AuthSessionResponse> {
+  const res = await requestJson<AuthSessionResponse>(
+    "/auth/login",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    10000
+  );
+  setAuthToken(res.access_token);
+  return res;
+}
+
+export async function logoutAccount(): Promise<void> {
+  try {
+    await requestJson<{ status: string }>(
+      "/auth/logout",
+      { method: "POST" },
+      5000
+    );
+  } finally {
+    clearAuthToken();
+  }
+}
+
+export async function fetchCurrentUser(
+  signal?: AbortSignal
+): Promise<AuthUserProfile> {
+  return requestJson<AuthUserProfile>(
+    "/auth/me",
+    { method: "GET", cache: "no-store", signal },
+    8000
+  );
+}
+
+export async function claimLegacyOwnership(recoveryCode: string): Promise<{
+  claimed_projects: number;
+  claimed_videos: number;
+  message: string;
+}> {
+  return requestJson(
+    "/auth/claim-legacy-projects",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ recovery_code: recoveryCode }),
+    },
+    15000
+  );
+}
+
+export async function persistUserSettings(
+  settings: Record<string, unknown>
+): Promise<void> {
+  await requestJson(
+    "/auth/settings",
+    {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ settings }),
+    },
+    8000
+  );
 }
 
 export async function getNotesEditorWorkspace(

@@ -1,6 +1,8 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
 
 from app.config import Settings, get_settings
+from app.dependencies.auth import assert_project_access, require_authenticated_user
+from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.video_schema import OutputModeEnum, ProcessingQualityEnum
 from app.schemas.youtube_schema import (
     YouTubeDirectMediaRequest,
@@ -35,6 +37,7 @@ def get_youtube_ingestion_service(
     summary="Report compliant YouTube ingestion methods and limitations",
 )
 def get_youtube_ingestion_capabilities(
+    _user: UserProfileSchema | None = Depends(require_authenticated_user),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeIngestionCapabilitiesResponse:
     return service.get_capabilities()
@@ -47,6 +50,7 @@ def get_youtube_ingestion_capabilities(
 )
 def fetch_youtube_metadata(
     payload: YouTubeMetadataRequest,
+    _user: UserProfileSchema | None = Depends(require_authenticated_user),
     service: YouTubeService = Depends(get_youtube_service),
 ) -> YouTubeMetadataResponse:
     return service.fetch_metadata(
@@ -63,11 +67,16 @@ def fetch_youtube_metadata(
 def start_youtube_project_ingestion(
     project_id: str,
     background_tasks: BackgroundTasks,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeIngestionResponse:
+    assert_project_access(settings, user, project_id)
     return service.start_authorized_ingestion(
         project_id=project_id,
         background_tasks=background_tasks,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
     )
 
 
@@ -80,14 +89,20 @@ def ingest_authorized_direct_media_url(
     project_id: str,
     payload: YouTubeDirectMediaRequest,
     background_tasks: BackgroundTasks,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeIngestionResponse:
+    assert_project_access(settings, user, project_id)
     return service.ingest_authorized_direct_url(
         project_id=project_id,
         media_url=payload.media_url,
         auto_extract_frames=payload.auto_extract_frames,
         auto_run_ocr=payload.auto_run_ocr,
+        auto_generate_pdf=payload.auto_run_ocr,
         background_tasks=background_tasks,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
     )
 
 
@@ -105,8 +120,12 @@ async def associate_local_video_to_youtube_project(
     preserve_intermediate_steps: bool | None = Form(default=None),
     auto_extract_frames: bool = Form(default=True),
     auto_run_ocr: bool = Form(default=False),
+    auto_generate_pdf: bool = Form(default=False),
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeIngestionResponse:
+    assert_project_access(settings, user, project_id)
     return await service.associate_local_video(
         project_id=project_id,
         file=file,
@@ -115,7 +134,10 @@ async def associate_local_video_to_youtube_project(
         preserve_intermediate_steps=preserve_intermediate_steps,
         auto_extract_frames=auto_extract_frames,
         auto_run_ocr=auto_run_ocr,
+        auto_generate_pdf=auto_generate_pdf,
         background_tasks=background_tasks,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
     )
 
 
@@ -128,12 +150,17 @@ def process_youtube_project(
     project_id: str,
     payload: YouTubeProcessRequest,
     background_tasks: BackgroundTasks,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeProjectStatusResponse:
+    assert_project_access(settings, user, project_id)
     return service.process_project(
         project_id=project_id,
         request=payload,
         background_tasks=background_tasks,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
     )
 
 
@@ -144,9 +171,16 @@ def process_youtube_project(
 )
 def get_youtube_project_status(
     project_id: str,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
     service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
 ) -> YouTubeProjectStatusResponse:
-    return service.get_project_status(project_id)
+    assert_project_access(settings, user, project_id)
+    return service.get_project_status(
+        project_id,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
+    )
 
 
 @router.delete(

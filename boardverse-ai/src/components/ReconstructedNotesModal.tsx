@@ -20,13 +20,16 @@ import {
   ApiError,
   cancelBoardReconstruction,
   cancelPdfJob,
+  downloadPdfAuthenticated,
   generatePdfNotes,
+  getAuthFetchInit,
   getNotesEditorWorkspace,
   getPdfDownloadUrl,
   getPdfHistory,
   getPdfPreviewUrl,
   getPdfStatus,
   getReconstructionStatus,
+  openPdfPreviewTabAuthenticated,
   regeneratePdfNotes,
   resolveBackendAssetUrl,
   retryBoardReconstruction,
@@ -399,7 +402,10 @@ export function ReconstructedNotesModal({
 
     const loadPdfBlob = async () => {
       const fetchOne = async (target: string) => {
-        const res = await fetch(target, { cache: "no-store", signal: controller.signal });
+        const res = await fetch(
+          target,
+          getAuthFetchInit({ cache: "no-store", signal: controller.signal })
+        );
         if (!res.ok) {
           let detail = `Failed to load PDF preview (HTTP ${res.status}).`;
           try {
@@ -899,25 +905,38 @@ export function ReconstructedNotesModal({
                         </span>
                       )}
                     </div>
-                    <div className="flex items-center gap-2">
-                      <a
-                        href={resolveBackendAssetUrl(previewUrl)}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (videoId) {
+                            void openPdfPreviewTabAuthenticated(
+                              videoId,
+                              activePreviewId,
+                              activeHistoryItem?.output_mode
+                            ).catch(() => {});
+                          }
+                        }}
                         className="inline-flex items-center gap-1 rounded border border-slate-700 bg-slate-950 px-2 py-0.5 text-slate-200 hover:text-white"
                       >
                         <ExternalLink className="h-3 w-3" />
                         <span>Open Tab</span>
-                      </a>
-                      {downloadUrl && (
-                        <a
-                          href={downloadUrl}
-                          download
+                      </button>
+                      {downloadUrl && videoId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void downloadPdfAuthenticated(
+                              videoId,
+                              activePreviewId,
+                              activeHistoryItem?.output_mode
+                            ).catch(() => {});
+                          }}
                           className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2 py-0.5 text-emerald-100 hover:bg-emerald-500/25"
                         >
                           <Download className="h-3 w-3" />
                           <span>Download</span>
-                        </a>
+                        </button>
                       )}
                     </div>
                   </div>
@@ -937,7 +956,7 @@ export function ReconstructedNotesModal({
                   <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center text-xs text-rose-200">
                     <AlertTriangle className="h-8 w-8 text-rose-400" />
                     <p className="max-w-md font-medium">{pdfPreviewError}</p>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center justify-center gap-2">
                       <button
                         type="button"
                         onClick={() => setPdfPreviewRetryTick((t) => t + 1)}
@@ -946,24 +965,45 @@ export function ReconstructedNotesModal({
                         <RefreshCw className="h-3.5 w-3.5" />
                         <span>Retry Preview</span>
                       </button>
-                      <a
-                        href={resolveBackendAssetUrl(previewUrl)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-blue-100 hover:bg-blue-500/25"
-                      >
-                        <ExternalLink className="h-3.5 w-3.5" />
-                        <span>Open Direct Link</span>
-                      </a>
+                      {videoId && (
+                        <button
+                          type="button"
+                          onClick={() => void handleGeneratePdf(true)}
+                          className="inline-flex items-center gap-1 rounded border border-blue-500/40 bg-blue-500/15 px-3 py-1.5 text-blue-100 hover:bg-blue-500/25"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>Regenerate PDF</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 ) : pdfBlobUrl ? (
-                  <iframe
-                    key={pdfBlobUrl}
-                    title="Generated Lecture PDF Preview"
-                    src={`${pdfBlobUrl}#view=FitH`}
-                    className="h-full min-h-[520px] w-full flex-1 bg-white"
-                  />
+                  <div className="flex flex-1 flex-col min-h-[420px]">
+                    <div className="flex sm:hidden items-center justify-between gap-2 border-b border-slate-800 bg-slate-900/90 px-3 py-2 text-xs text-slate-300">
+                      <span>Mobile PDF Controls</span>
+                      {videoId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void downloadPdfAuthenticated(
+                              videoId,
+                              activePreviewId,
+                              activeHistoryItem?.output_mode
+                            ).catch(() => {});
+                          }}
+                          className="rounded bg-emerald-600 px-2.5 py-1 font-semibold text-white"
+                        >
+                          Save PDF
+                        </button>
+                      )}
+                    </div>
+                    <iframe
+                      key={pdfBlobUrl}
+                      title="Generated Lecture PDF Preview"
+                      src={`${pdfBlobUrl}#view=FitH`}
+                      className="h-full min-h-[420px] sm:min-h-[520px] w-full flex-1 bg-white"
+                    />
+                  </div>
                 ) : null}
               </div>
             </div>

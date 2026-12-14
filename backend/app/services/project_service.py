@@ -2,6 +2,9 @@ import json
 from pathlib import Path
 
 from app.config import Settings
+from app.db.database import session_scope
+from app.db.migrations import ensure_database_initialized
+from app.db.models import ProjectRecord
 from app.schemas.project_schema import ProjectDraftSchema, SelectedFileSchema
 from app.schemas.video_schema import VideoMetadataResponse, VideoProcessingStatusEnum
 from app.services.frame_storage_service import FrameStorageService
@@ -179,9 +182,20 @@ class ProjectService:
             }
         )
 
-    def list_projects(self) -> list[ProjectDraftSchema]:
+    def list_projects(
+        self,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> list[ProjectDraftSchema]:
         stored_raw, dismissed_ids = self._read_store()
-        backend_videos = VideoService(self.settings).list_videos()
+        backend_videos = VideoService(self.settings).list_videos(
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
+        all_videos_map = {
+            v.video_id: v
+            for v in VideoService(self.settings).list_videos()
+        }
         frame_storage = FrameStorageService(self.settings)
         ocr_storage = OCRStorageService(self.settings)
         videos_by_id = {v.video_id: v for v in backend_videos}
@@ -192,6 +206,8 @@ class ProjectService:
         for item in stored_raw:
             try:
                 proj = ProjectDraftSchema.model_validate(item)
+                if enforce_owner and proj.ownerUserId != owner_user_id:
+                    continue
                 # Link legacy unlinked file drafts if they match an existing backend video by name+size
                 if (
                     proj.sourceType == "file"
@@ -207,8 +223,9 @@ class ProjectService:
                             proj.backendStoredFilename = video.stored_filename
                             break
 
-                if proj.backendVideoId and proj.backendVideoId in videos_by_id:
-                    video = videos_by_id[proj.backendVideoId]
+                lookup_videos = videos_by_id if enforce_owner else all_videos_map
+                if proj.backendVideoId and proj.backendVideoId in lookup_videos:
+                    video = lookup_videos[proj.backendVideoId]
                     proj.backendMetadata = video
                     proj.backendStatus = video.processing_status.value
                     proj.status = video.processing_status.value
@@ -252,7 +269,7 @@ class ProjectService:
                         or ("direct_ingestion_unavailable" if proj.youtubeMetadata else "metadata_pending")
                     )
 
-                if proj.backendVideoId and proj.backendVideoId in videos_by_id:
+                if proj.backendVideoId and proj.backendVideoId in (videos_by_id if enforce_owner else all_videos_map):
                     ocr_st = ocr_storage.load_status(proj.backendVideoId)
                     if ocr_st is not None:
                         proj.ocrStatus = ocr_st.status.value
@@ -294,35 +311,110 @@ class ProjectService:
             if (
                 proj.sourceType == "youtube"
                 and proj.backendVideoId
-                and proj.backendVideoId not in videos_by_id
+                and proj.backendVideoId not in all_videos_map
             ):
                 proj = self._clear_youtube_video_refs(proj)
                 stale_cleaned = True
             reconciled_projects.append(proj)
         projects = reconciled_projects
 
-        linked_video_ids = {
-            p.backendVideoId for p in projects if p.backendVideoId
-        }
+        all_linked_video_ids = {
+            item.get("backendVideoId")
+            for item in stored_raw
+            if isinstance(item, dict) and item.get("backendVideoId")
+        } | {p.backendVideoId for p in projects if p.backendVideoId}
 
         recovered_added = False
         for video in backend_videos:
-            if video.video_id not in linked_video_ids and video.video_id not in dismissed_set:
-                projects.append(self._build_project_from_video(video))
+            if video.video_id not in all_linked_video_ids and video.video_id not in dismissed_set:
+                rec_proj = self._build_project_from_video(video)
+                if enforce_owner and owner_user_id:
+                    rec_proj.ownerUserId = owner_user_id
+                projects.append(rec_proj)
                 recovered_added = True
 
         projects.sort(key=lambda p: p.createdAt, reverse=True)
 
-        if recovered_added or dedup_changed or stale_cleaned:
-            self._write_store(
-                [p.model_dump(mode="json") for p in projects],
-                dismissed_ids,
-            )
+        if recovered_added or (not enforce_owner and (dedup_changed or stale_cleaned)):
+            if enforce_owner:
+                by_id = {p.id: p.model_dump(mode="json") for p in projects}
+                merged_raw = [by_id.get(item.get("id"), item) for item in stored_raw if isinstance(item, dict)]
+                seen_ids = {item.get("id") for item in merged_raw}
+                for p in projects:
+                    if p.id not in seen_ids:
+                        merged_raw.insert(0, p.model_dump(mode="json"))
+                self._write_store(merged_raw, dismissed_ids)
+            else:
+                self._write_store(
+                    [p.model_dump(mode="json") for p in projects],
+                    dismissed_ids,
+                )
 
         return projects
 
-    def upsert_project(self, project: ProjectDraftSchema) -> ProjectDraftSchema:
+    def _sync_project_db(self, proj: ProjectDraftSchema) -> None:
+        try:
+            ensure_database_initialized(self.settings)
+            with session_scope(self.settings) as db:
+                rec = db.get(ProjectRecord, proj.id)
+                serialized = json.dumps(proj.model_dump(mode="json"))
+                if rec is None:
+                    db.add(
+                        ProjectRecord(
+                            id=proj.id,
+                            owner_user_id=proj.ownerUserId,
+                            title=proj.title,
+                            subject=proj.subject,
+                            source_type=proj.sourceType,
+                            backend_video_id=proj.backendVideoId,
+                            youtube_url=proj.youtubeUrl,
+                            youtube_video_id=proj.youtubeVideoId,
+                            status=proj.status,
+                            output_mode=proj.outputMode.value,
+                            quality=proj.quality.value,
+                            payload_json=serialized,
+                        )
+                    )
+                else:
+                    if proj.ownerUserId is not None:
+                        rec.owner_user_id = proj.ownerUserId
+                    rec.title = proj.title
+                    rec.subject = proj.subject
+                    rec.source_type = proj.sourceType
+                    rec.backend_video_id = proj.backendVideoId
+                    rec.youtube_url = proj.youtubeUrl
+                    rec.youtube_video_id = proj.youtubeVideoId
+                    rec.status = proj.status
+                    rec.output_mode = proj.outputMode.value
+                    rec.quality = proj.quality.value
+                    rec.payload_json = serialized
+        except Exception:
+            pass
+
+    def upsert_project(
+        self,
+        project: ProjectDraftSchema,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> ProjectDraftSchema:
+        from fastapi import HTTPException, status as http_status
+
         stored_raw, dismissed_ids = self._read_store()
+        if enforce_owner:
+            existing_match = next(
+                (item for item in stored_raw if isinstance(item, dict) and item.get("id") == project.id),
+                None,
+            )
+            if existing_match is not None and existing_match.get("ownerUserId") != owner_user_id:
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="You do not have permission to modify this project.",
+                )
+            if owner_user_id:
+                project.ownerUserId = owner_user_id
+        elif owner_user_id and not project.ownerUserId:
+            project.ownerUserId = owner_user_id
+
         updated_list: list[dict] = []
         replaced = False
 
@@ -397,6 +489,7 @@ class ProjectService:
                 if (
                     item.get("sourceType") == "youtube"
                     and item.get("id") != project.id
+                    and (not enforce_owner or item.get("ownerUserId") == owner_user_id)
                     and (item.get("youtubeVideoId"), str(item.get("title", "")).strip().lower()) == target_sig
                 ):
                     existing_yt_dup_id = item.get("id")
@@ -442,10 +535,29 @@ class ProjectService:
             ]
 
         self._write_store(updated_list, dismissed_ids)
+        self._sync_project_db(project)
         return project
 
-    def delete_project(self, project_id: str) -> dict:
+    def delete_project(
+        self,
+        project_id: str,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> dict:
+        from fastapi import HTTPException, status as http_status
+
         stored_raw, dismissed_ids = self._read_store()
+        if enforce_owner:
+            target = next(
+                (item for item in stored_raw if isinstance(item, dict) and item.get("id") == project_id),
+                None,
+            )
+            if target is not None and target.get("ownerUserId") != owner_user_id:
+                raise HTTPException(
+                    status_code=http_status.HTTP_403_FORBIDDEN,
+                    detail="You do not have permission to delete this project.",
+                )
+
         remaining: list[dict] = []
         removed_video_id: str | None = None
 
@@ -470,10 +582,22 @@ class ProjectService:
             dismissed_ids.append(removed_video_id)
 
         self._write_store(remaining, dismissed_ids)
+        try:
+            ensure_database_initialized(self.settings)
+            with session_scope(self.settings) as db:
+                rec = db.get(ProjectRecord, project_id)
+                if rec is not None:
+                    db.delete(rec)
+        except Exception:
+            pass
         return {"deleted": True, "project_id": project_id}
 
-    def recover_dismissed_uploads(self) -> list[ProjectDraftSchema]:
-        """Clear dismissed upload flags so all backend videos in uploads/ appear in My Projects."""
+    def recover_dismissed_uploads(
+        self,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> list[ProjectDraftSchema]:
+        """Clear dismissed upload flags so owned backend videos in uploads/ appear in My Projects."""
         stored_raw, _ = self._read_store()
         self._write_store(stored_raw, [])
-        return self.list_projects()
+        return self.list_projects(owner_user_id=owner_user_id, enforce_owner=enforce_owner)
