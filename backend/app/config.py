@@ -88,6 +88,20 @@ class Settings(BaseSettings):
     auth_cookie_secure: bool = False
     auth_login_max_attempts: int = 5
     auth_login_window_seconds: int = 60
+    password_reset_otp_ttl_seconds: int = 300
+    password_reset_otp_max_attempts: int = 5
+    password_reset_session_ttl_seconds: int = 300
+    password_reset_cooldown_seconds: int = 60
+    password_reset_max_requests: int = 5
+    password_reset_window_seconds: int = 900
+    frontend_base_url: str = "http://localhost:3000"
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from_email: str = ""
+    smtp_use_tls: bool = True
+    smtp_use_ssl: bool = False
     api_rate_limit_requests: int = 300
     api_rate_limit_window_seconds: int = 60
     legacy_recovery_code: str = ""
@@ -174,6 +188,19 @@ class Settings(BaseSettings):
         raw_path = Path(raw)
         path = raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve()
         return path if path.is_dir() else None
+
+    @property
+    def effective_smtp_from_email(self) -> str:
+        return self.smtp_from_email.strip() or self.smtp_username.strip()
+
+    @property
+    def smtp_configured(self) -> bool:
+        host = self.smtp_host.strip()
+        if not host or not self.effective_smtp_from_email:
+            return False
+        if "gmail" in host.lower():
+            return bool(self.smtp_username.strip() and self.smtp_password.strip())
+        return True
 
     @property
     def resolved_database_url(self) -> str:

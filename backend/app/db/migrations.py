@@ -16,6 +16,9 @@ from app.db.models import (
     NotesRecord,
     OCRRecord,
     PDFRecord,
+    PasswordResetOtp,
+    PasswordResetSession,
+    PasswordResetToken,
     ProcessingJobRecord,
     ProjectRecord,
     SchemaMigration,
@@ -24,7 +27,7 @@ from app.db.models import (
 
 logger = logging.getLogger(__name__)
 
-CURRENT_SCHEMA_VERSION = "2026_12_14_001_phase9_core"
+CURRENT_SCHEMA_VERSION = "2026_12_15_003_phase9_password_reset_otp"
 
 _INITIALIZED_DBS: set[str] = set()
 _INIT_LOCK = threading.Lock()

@@ -4,12 +4,19 @@ from app.config import Settings, get_settings
 from app.dependencies.auth import extract_bearer_or_cookie_token, require_authenticated_user
 from app.schemas.auth_schema import (
     AuthSessionResponse,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
     LegacyClaimRequest,
     LegacyClaimResponse,
+    PasswordRecoveryCapabilitiesResponse,
+    ResetPasswordRequest,
+    ResetPasswordResponse,
     UserLoginRequest,
     UserProfileSchema,
     UserRegisterRequest,
     UserSettingsPayload,
+    VerifyResetOtpRequest,
+    VerifyResetOtpResponse,
 )
 from app.services.auth_service import AuthService
 
@@ -162,3 +169,58 @@ def claim_legacy_projects(
             detail="Sign in first to claim existing local projects.",
         )
     return service.claim_legacy_projects(user.id, payload.recovery_code)
+
+
+@router.get(
+    "/recovery-capabilities",
+    response_model=PasswordRecoveryCapabilitiesResponse,
+    summary="Report whether SMTP email password recovery is configured cleanly on this backend",
+)
+def get_recovery_capabilities(
+    service: AuthService = Depends(get_auth_service),
+) -> PasswordRecoveryCapabilitiesResponse:
+    return service.get_recovery_capabilities()
+
+
+@router.post(
+    "/forgot-password",
+    response_model=ForgotPasswordResponse,
+    summary="Send a cryptographically generated 6-digit password reset OTP via configured SMTP",
+)
+def forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    service: AuthService = Depends(get_auth_service),
+) -> ForgotPasswordResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    return service.request_password_reset_otp(email=payload.email, client_ip=client_ip)
+
+
+@router.post(
+    "/verify-reset-otp",
+    response_model=VerifyResetOtpResponse,
+    summary="Verify a 6-digit OTP (5-min expiry, max 5 attempts) and issue a short-lived single-use reset session",
+)
+def verify_reset_otp(
+    payload: VerifyResetOtpRequest,
+    request: Request,
+    service: AuthService = Depends(get_auth_service),
+) -> VerifyResetOtpResponse:
+    client_ip = request.client.host if request.client else "unknown"
+    return service.verify_reset_otp(email=payload.email, otp=payload.otp, client_ip=client_ip)
+
+
+@router.post(
+    "/reset-password",
+    response_model=ResetPasswordResponse,
+    summary="Reset password using a verified single-use reset session and invalidate prior sessions",
+)
+def reset_password(
+    payload: ResetPasswordRequest,
+    service: AuthService = Depends(get_auth_service),
+) -> ResetPasswordResponse:
+    return service.reset_password_with_session(
+        reset_session_token=payload.reset_session_token,
+        new_password=payload.new_password,
+        confirm_password=payload.confirm_password,
+    )

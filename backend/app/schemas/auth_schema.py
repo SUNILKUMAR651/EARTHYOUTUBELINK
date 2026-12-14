@@ -43,3 +43,48 @@ class LegacyClaimResponse(BaseModel):
 
 class UserSettingsPayload(BaseModel):
     settings: dict = Field(default_factory=dict)
+
+
+class ForgotPasswordRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+
+
+class ForgotPasswordResponse(BaseModel):
+    status: str
+    email_delivery_configured: bool
+    message: str
+    cooldown_seconds: int = 60
+    otp_ttl_seconds: int = 300
+
+
+class VerifyResetOtpRequest(BaseModel):
+    email: str = Field(..., min_length=5, max_length=255)
+    otp: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
+class VerifyResetOtpResponse(BaseModel):
+    status: str
+    reset_session_token: str
+    expires_in_seconds: int
+    message: str
+
+
+class ResetPasswordRequest(BaseModel):
+    reset_session_token: str = Field(..., min_length=16, max_length=512)
+    new_password: str = Field(..., min_length=8, max_length=128)
+    confirm_password: str = Field(..., min_length=8, max_length=128)
+
+
+class ResetPasswordResponse(BaseModel):
+    status: str
+    message: str
+
+
+class PasswordRecoveryCapabilitiesResponse(BaseModel):
+    email_delivery_configured: bool
+    otp_ttl_seconds: int
+    otp_max_attempts: int
+    reset_session_ttl_seconds: int
+    resend_cooldown_seconds: int
+    local_reset_supported: bool = True
+    message: str

@@ -1419,6 +1419,80 @@ export async function persistUserSettings(
   );
 }
 
+export interface PasswordRecoveryCapabilities {
+  email_delivery_configured: boolean;
+  otp_ttl_seconds: number;
+  otp_max_attempts: number;
+  reset_session_ttl_seconds: number;
+  resend_cooldown_seconds: number;
+  local_reset_supported: boolean;
+  message: string;
+}
+
+export async function getPasswordRecoveryCapabilities(
+  signal?: AbortSignal
+): Promise<PasswordRecoveryCapabilities> {
+  return requestJson<PasswordRecoveryCapabilities>(
+    "/auth/recovery-capabilities",
+    { method: "GET", cache: "no-store", signal },
+    8000
+  );
+}
+
+export async function requestForgotPassword(email: string): Promise<{
+  status: string;
+  email_delivery_configured: boolean;
+  message: string;
+  cooldown_seconds: number;
+  otp_ttl_seconds: number;
+}> {
+  return requestJson(
+    "/auth/forgot-password",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email }),
+    },
+    15000
+  );
+}
+
+export async function verifyResetOtp(payload: {
+  email: string;
+  otp: string;
+}): Promise<{
+  status: string;
+  reset_session_token: string;
+  expires_in_seconds: number;
+  message: string;
+}> {
+  return requestJson(
+    "/auth/verify-reset-otp",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    12000
+  );
+}
+
+export async function submitResetPassword(payload: {
+  reset_session_token: string;
+  new_password: string;
+  confirm_password: string;
+}): Promise<{ status: string; message: string }> {
+  return requestJson(
+    "/auth/reset-password",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    12000
+  );
+}
+
 export async function getNotesEditorWorkspace(
   videoId: string,
   signal?: AbortSignal

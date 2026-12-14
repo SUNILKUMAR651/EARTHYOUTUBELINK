@@ -52,6 +52,27 @@ def hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def generate_numeric_otp(digits: int = 6) -> str:
+    """Generate a cryptographically secure zero-padded numeric OTP."""
+    if digits < 4 or digits > 10:
+        raise ValueError("OTP length must be between 4 and 10 digits.")
+    return f"{secrets.randbelow(10**digits):0{digits}d}"
+
+
+def hash_keyed_value(value: str, secret: str, context: str = "") -> str:
+    """Derive a server-keyed HMAC-SHA256 digest so OTPs/tokens cannot be cracked offline."""
+    msg = f"{context}:{value}".encode("utf-8")
+    return hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def verify_keyed_value(value: str, stored_digest: str, secret: str, context: str = "") -> bool:
+    """Constant-time verification of a keyed HMAC-SHA256 digest."""
+    if not stored_digest:
+        return False
+    expected = hash_keyed_value(value, secret, context=context)
+    return hmac.compare_digest(expected, stored_digest)
+
+
 def sign_session_token(
     session_id: str,
     user_id: str,

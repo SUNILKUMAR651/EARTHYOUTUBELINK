@@ -13,9 +13,16 @@ from fastapi.testclient import TestClient
 from app.config import Settings, get_settings
 from app.db.database import session_scope
 from app.db.migrations import initialize_database, mark_interrupted_jobs_on_startup
-from app.db.models import ProcessingJobRecord, UserSession
+from app.db.models import (
+    PasswordResetOtp,
+    PasswordResetSession,
+    PasswordResetToken,
+    ProcessingJobRecord,
+    UserSession,
+)
 from app.main import app
 from app.services.auth_service import AuthService
+from app.utils.security_utils import hash_keyed_value
 
 
 def _phase9_settings(tmp_path: Path, **overrides) -> Settings:
@@ -34,6 +41,8 @@ def _phase9_settings(tmp_path: Path, **overrides) -> Settings:
         "auth_secret_key": "phase9-test-secret-key-must-be-at-least-32-chars",
         "legacy_recovery_code": "BV-TEST-CLAIM-999",
         "allow_private_media_urls": False,
+        "smtp_host": "",
+        "smtp_from_email": "",
     }
     params.update(overrides)
     s = Settings(**params)
@@ -157,6 +166,25 @@ def test_phase9_auth_lifecycle_rate_limit_and_expiration(tmp_path: Path) -> None
             assert client.post("/api/v1/auth/logout", headers=headers).status_code == 200
             assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
             assert client.get("/api/v1/projects", headers=headers).status_code == 401
+
+            # Password reset utility updates existing user password cleanly while keeping account intact
+            from scripts.reset_user_password import reset_existing_user_password
+
+            uid_reset = reset_existing_user_password("alice@example.com", "NewStrongPassword99!", settings=s)
+            assert uid_reset == reg.json()["user"]["id"]
+            assert (
+                client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "alice@example.com", "password": "StrongPassword123!"},
+                ).status_code
+                == 401
+            )
+            reset_ok = client.post(
+                "/api/v1/auth/login",
+                json={"email": "alice@example.com", "password": "NewStrongPassword99!"},
+            )
+            assert reset_ok.status_code == 200
+            assert reset_ok.json()["user"]["email"] == "alice@example.com"
     finally:
         app.dependency_overrides.clear()
         AuthService.reset_rate_limiter()
@@ -522,6 +550,245 @@ def test_phase9_authorized_youtube_project_to_pdf_pipeline(tmp_path: Path) -> No
 
             dl = client.get(f"/api/v1/notes/{vid}/pdf/download", headers=headers)
             assert dl.status_code == 200 and dl.content.startswith(b"%PDF")
+    finally:
+        app.dependency_overrides.clear()
+        AuthService.reset_rate_limiter()
+
+
+def test_phase9_forgot_password_otp_verification_and_smtp_guards(tmp_path: Path) -> None:
+    AuthService.reset_rate_limiter()
+
+    # 1. Without SMTP configured, /recovery-capabilities reports pending SMTP and /forgot-password returns 503 honestly
+    s_no_smtp = _phase9_settings(tmp_path / "no_smtp")
+    assert s_no_smtp.smtp_configured is False
+    # Gmail SMTP host without App Password must also stay unconfigured
+    s_gmail_no_pw = _phase9_settings(
+        tmp_path / "gmail_no_pw",
+        smtp_host="smtp.gmail.com",
+        smtp_username="tutor@gmail.com",
+        smtp_password="",
+    )
+    assert s_gmail_no_pw.smtp_configured is False
+
+    app.dependency_overrides[get_settings] = lambda: s_no_smtp
+    try:
+        with TestClient(app) as client:
+            caps = client.get("/api/v1/auth/recovery-capabilities")
+            assert caps.status_code == 200
+            caps_json = caps.json()
+            assert caps_json["email_delivery_configured"] is False
+            assert caps_json["otp_ttl_seconds"] == 300
+            assert caps_json["otp_max_attempts"] == 5
+            assert caps_json["reset_session_ttl_seconds"] == 300
+            assert caps_json["resend_cooldown_seconds"] == 60
+
+            unavail = client.post("/api/v1/auth/forgot-password", json={"email": "megha@example.com"})
+            assert unavail.status_code == 503
+            assert "pending" in unavail.json()["detail"].lower()
+    finally:
+        app.dependency_overrides.clear()
+        AuthService.reset_rate_limiter()
+
+    # 2. With Gmail SMTP + App Password configured, verify full 6-digit OTP lifecycle
+    s_smtp = _phase9_settings(
+        tmp_path / "with_gmail_smtp",
+        smtp_host="smtp.gmail.com",
+        smtp_port=587,
+        smtp_username="sender@gmail.com",
+        smtp_password="abcd efgh ijkl mnop",
+        smtp_from_email="sender@gmail.com",
+        smtp_use_tls=True,
+    )
+    assert s_smtp.smtp_configured is True
+    sent_otps: list[tuple[str, str]] = []
+
+    def _fake_send_otp(self_svc, recipient_email: str, otp_code: str) -> None:
+        sent_otps.append((recipient_email, otp_code))
+
+    app.dependency_overrides[get_settings] = lambda: s_smtp
+    try:
+        with patch.object(AuthService, "_send_reset_otp_email", _fake_send_otp), TestClient(app) as client:
+            caps = client.get("/api/v1/auth/recovery-capabilities")
+            assert caps.status_code == 200
+            assert caps.json()["email_delivery_configured"] is True
+
+            reg = client.post(
+                "/api/v1/auth/register",
+                json={"email": "recover@example.com", "password": "OldPassword123!", "full_name": "Recover User"},
+            )
+            assert reg.status_code == 201
+            user_id = reg.json()["user"]["id"]
+            old_session_token = reg.json()["access_token"]
+            old_headers = {"Authorization": f"Bearer {old_session_token}"}
+
+            proj_payload = {
+                "id": "recovery-owned-proj-1",
+                "title": "Owned Recovery Lecture",
+                "subject": "maths",
+                "sourceType": "file",
+                "outputMode": "hybrid",
+                "quality": "balanced",
+                "createdAt": "2026-12-15T00:00:00Z",
+            }
+            assert client.post("/api/v1/projects", json=proj_payload, headers=old_headers).status_code == 200
+
+            # Anti-enumeration: unknown email returns generic 200 without sending email
+            unknown_resp = client.post("/api/v1/auth/forgot-password", json={"email": "nobody@example.com"})
+            assert unknown_resp.status_code == 200
+            assert len(sent_otps) == 0
+
+            # Registered email gets identical generic 200 and receives a 6-digit numeric OTP
+            known_resp = client.post("/api/v1/auth/forgot-password", json={"email": "recover@example.com"})
+            assert known_resp.status_code == 200
+            assert known_resp.json()["message"] == unknown_resp.json()["message"]
+            assert known_resp.json()["cooldown_seconds"] == 60
+            assert known_resp.json()["otp_ttl_seconds"] == 300
+            assert len(sent_otps) == 1
+            recipient, otp_1 = sent_otps[0]
+            assert recipient == "recover@example.com"
+            assert len(otp_1) == 6 and otp_1.isdigit()
+
+            # Resend hits 60s cooldown with Retry-After
+            cd_resp = client.post("/api/v1/auth/forgot-password", json={"email": "recover@example.com"})
+            assert cd_resp.status_code == 429
+            assert int(cd_resp.headers["Retry-After"]) > 0
+
+            # DB stores keyed HMAC-SHA256 hash (not plaintext OTP) with 5-minute TTL
+            with session_scope(s_smtp) as db:
+                rows = db.query(PasswordResetOtp).all()
+                assert len(rows) == 1
+                row = rows[0]
+                assert row.otp_hash != otp_1
+                assert row.otp_hash == hash_keyed_value(
+                    otp_1,
+                    s_smtp.resolved_auth_secret,
+                    context=f"otp:{user_id}:{row.id}",
+                )
+                assert row.attempts == 0
+                assert row.max_attempts == 5
+
+            # Cannot call /reset-password directly without OTP verification
+            direct_fail = client.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "reset_session_token": "unverified-forged-session-token-1234",
+                    "new_password": "NewStrongPassword99!",
+                    "confirm_password": "NewStrongPassword99!",
+                },
+            )
+            assert direct_fail.status_code == 400
+
+            # 5 incorrect OTP attempts lock/invalidate the OTP
+            wrong_otp = "000000" if otp_1 != "000000" else "999999"
+            for idx in range(5):
+                bad = client.post(
+                    "/api/v1/auth/verify-reset-otp",
+                    json={"email": "recover@example.com", "otp": wrong_otp},
+                )
+                assert bad.status_code == (429 if idx == 4 else 400)
+
+            # Even the previously valid OTP is now invalidated after 5 failed attempts
+            after_lock = client.post(
+                "/api/v1/auth/verify-reset-otp",
+                json={"email": "recover@example.com", "otp": otp_1},
+            )
+            assert after_lock.status_code == 400
+
+            # Request a fresh OTP after cooldown reset; verify expired OTP fails cleanly
+            AuthService.reset_rate_limiter()
+            res2 = client.post("/api/v1/auth/forgot-password", json={"email": "recover@example.com"})
+            assert res2.status_code == 200
+            otp_2 = sent_otps[-1][1]
+            with session_scope(s_smtp) as db:
+                latest = db.query(PasswordResetOtp).filter(PasswordResetOtp.used_at.is_(None)).one()
+                latest.expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+            exp_check = client.post(
+                "/api/v1/auth/verify-reset-otp",
+                json={"email": "recover@example.com", "otp": otp_2},
+            )
+            assert exp_check.status_code == 400
+            assert "expired" in exp_check.json()["detail"].lower()
+
+            # Issue OTP #3 -> verify OTP -> receive short-lived single-use reset session
+            AuthService.reset_rate_limiter()
+            res3 = client.post("/api/v1/auth/forgot-password", json={"email": "recover@example.com"})
+            assert res3.status_code == 200
+            otp_3 = sent_otps[-1][1]
+            ver_ok = client.post(
+                "/api/v1/auth/verify-reset-otp",
+                json={"email": "recover@example.com", "otp": otp_3},
+            )
+            assert ver_ok.status_code == 200
+            reset_session_token = ver_ok.json()["reset_session_token"]
+            assert len(reset_session_token) >= 32
+            assert ver_ok.json()["expires_in_seconds"] == 300
+
+            # Verified OTP cannot be replayed
+            otp_replay = client.post(
+                "/api/v1/auth/verify-reset-otp",
+                json={"email": "recover@example.com", "otp": otp_3},
+            )
+            assert otp_replay.status_code == 400
+
+            # Reset session is stored hashed (not plaintext)
+            with session_scope(s_smtp) as db:
+                rs = db.query(PasswordResetSession).filter(PasswordResetSession.used_at.is_(None)).one()
+                assert rs.token_hash != reset_session_token
+
+            # Confirm password mismatch rejected
+            mismatch = client.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "reset_session_token": reset_session_token,
+                    "new_password": "NewStrongPassword99!",
+                    "confirm_password": "MismatchPassword99!",
+                },
+            )
+            assert mismatch.status_code == 400
+
+            # Reset succeeds, revokes old login session, invalidates reset session & OTPs, keeps projects
+            ok_reset = client.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "reset_session_token": reset_session_token,
+                    "new_password": "NewStrongPassword99!",
+                    "confirm_password": "NewStrongPassword99!",
+                },
+            )
+            assert ok_reset.status_code == 200
+            assert ok_reset.json()["status"] == "password_reset"
+
+            # Single-use reset session replay rejected
+            replay_sess = client.post(
+                "/api/v1/auth/reset-password",
+                json={
+                    "reset_session_token": reset_session_token,
+                    "new_password": "AnotherPassword99!",
+                    "confirm_password": "AnotherPassword99!",
+                },
+            )
+            assert replay_sess.status_code == 400
+
+            # Previous active login session invalidated immediately
+            assert client.get("/api/v1/auth/me", headers=old_headers).status_code == 401
+
+            # Old password rejected, new password accepted with preserved user_id & owned projects
+            assert (
+                client.post(
+                    "/api/v1/auth/login",
+                    json={"email": "recover@example.com", "password": "OldPassword123!"},
+                ).status_code
+                == 401
+            )
+            new_login = client.post(
+                "/api/v1/auth/login",
+                json={"email": "recover@example.com", "password": "NewStrongPassword99!"},
+            )
+            assert new_login.status_code == 200
+            assert new_login.json()["user"]["id"] == user_id
+            new_headers = {"Authorization": f"Bearer {new_login.json()['access_token']}"}
+            projects = client.get("/api/v1/projects", headers=new_headers).json()
+            assert [p["id"] for p in projects] == ["recovery-owned-proj-1"]
     finally:
         app.dependency_overrides.clear()
         AuthService.reset_rate_limiter()
