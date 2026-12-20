@@ -1,5 +1,14 @@
+import json
 import logging
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from uuid import uuid4
 
 from fastapi import BackgroundTasks, HTTPException, UploadFile, status
 
@@ -9,6 +18,7 @@ from app.schemas.ocr_schema import OCRJobStatusEnum, OCRScopeEnum, OCRStartReque
 from app.schemas.project_schema import ProjectDraftSchema, SelectedFileSchema
 from app.schemas.video_schema import OutputModeEnum, ProcessingQualityEnum, VideoUploadResponse
 from app.schemas.youtube_schema import (
+    YouTubeDownloadRequest,
     YouTubeIngestionCapabilitiesResponse,
     YouTubeIngestionResponse,
     YouTubeProcessRequest,
@@ -18,6 +28,7 @@ from app.services.frame_job_service import ACTIVE_JOB_STATUSES, FrameJobService
 from app.services.ocr_job_service import OCRJobService
 from app.services.project_service import ProjectService
 from app.services.video_service import STATUS_PROGRESS_MAP, VideoService
+from app.services.youtube_service import YouTubeService
 
 ACTIVE_OCR_JOB_STATUSES = {
     OCRJobStatusEnum.QUEUED,
@@ -27,6 +38,11 @@ ACTIVE_OCR_JOB_STATUSES = {
 }
 
 logger = logging.getLogger(__name__)
+_DOWNLOAD_LOCK = threading.RLock()
+_ACTIVE_DOWNLOADS: set[str] = set()
+_YT_DOWNLOAD_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="bv-yt-dl")
+_YTDLP_PROGRESS_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%(?:.*?\bat\s+([^\s]+))?")
+_SAFE_PROJ_RE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 class YouTubeIngestionService:
@@ -54,10 +70,108 @@ class YouTubeIngestionService:
         self.project_service = ProjectService(settings)
         self.video_service = VideoService(settings)
 
+    def _resolve_ytdlp_binary(self) -> str | None:
+        if not self.settings.enable_ytdlp_ingestion:
+            return None
+        backend_root = Path(__file__).resolve().parent.parent.parent
+        configured = self.settings.ytdlp_path.strip()
+        candidates = [
+            configured,
+            str((backend_root / configured)) if configured and not Path(configured).is_absolute() else "",
+            shutil.which(configured) or "",
+            str(Path(sys.executable).resolve().parent / "yt-dlp.exe"),
+            str(Path(sys.executable).resolve().parent / "yt-dlp"),
+            shutil.which("yt-dlp") or "",
+            str(Path.home() / "AppData" / "Local" / "Programs" / "Python" / "Python311" / "Scripts" / "yt-dlp.exe"),
+        ]
+        for cand in candidates:
+            if not cand:
+                continue
+            p = Path(cand)
+            if p.is_file():
+                return str(p)
+        return None
+
+    @staticmethod
+    def _resolve_js_runtime_arg() -> str | None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            win_node = Path(r"C:\Program Files\nodejs\node.exe")
+            if win_node.is_file():
+                node_bin = str(win_node)
+        if node_bin:
+            return f"node:{node_bin}"
+        deno_bin = shutil.which("deno")
+        if deno_bin:
+            return f"deno:{deno_bin}"
+        return None
+
+    def _download_status_path(self, project_id: str) -> Path:
+        safe_pid = _SAFE_PROJ_RE.sub("_", project_id).strip("._") or "project"
+        dl_dir = (self.settings.output_path / "yt_downloads").resolve()
+        dl_dir.mkdir(parents=True, exist_ok=True)
+        return (dl_dir / f"{safe_pid}.json").resolve()
+
+    def _read_download_state(self, project_id: str) -> dict | None:
+        path = self._download_status_path(project_id)
+        with _DOWNLOAD_LOCK:
+            if not path.is_file():
+                return None
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                return None
+            if isinstance(data, dict) and data.get("status") in {"queued", "downloading", "preparing"}:
+                if project_id not in _ACTIVE_DOWNLOADS:
+                    data["status"] = "interrupted"
+                    data["error"] = data.get("error") or "YouTube download was interrupted by a backend restart."
+            return data if isinstance(data, dict) else None
+
+    def _write_download_state(self, project_id: str, payload: dict) -> None:
+        path = self._download_status_path(project_id)
+        encoded = json.dumps(payload, indent=2)
+        with _DOWNLOAD_LOCK:
+            tmp = path.with_name(f"{path.name}.{uuid4().hex[:8]}.tmp")
+            try:
+                tmp.write_text(encoded, encoding="utf-8")
+                tmp.replace(path)
+            except OSError:
+                path.write_text(encoded, encoding="utf-8")
+            finally:
+                tmp.unlink(missing_ok=True)
+
+    @staticmethod
+    def _format_ytdlp_error(raw_lines: list[str]) -> str:
+        joined = "\n".join(raw_lines)
+        lower = joined.lower()
+        if "sign in to confirm" in lower or "not a bot" in lower or "cookies" in lower:
+            return (
+                "YouTube requested bot verification / sign-in for automated download on this link. "
+                "Please download the video in your browser and attach it via Associate Authorized Video."
+            )
+        if "private video" in lower or "members-only" in lower:
+            return "This YouTube video is private or members-only and cannot be downloaded."
+        if "drm" in lower:
+            return "This video uses DRM protection and cannot be downloaded."
+        if "http error 403" in lower or "403: forbidden" in lower:
+            return (
+                "YouTube returned HTTP 403 Forbidden for the video stream. "
+                "Please click Retry Download & PDF, or attach the video via Associate Authorized Video."
+            )
+        if "file is larger than max-filesize" in lower or "max-filesize" in lower:
+            return "Video exceeds the maximum configured size limit for download."
+        err_lines = [ln for ln in raw_lines if "error:" in ln.lower()]
+        if err_lines:
+            return err_lines[-1].strip()[:320]
+        return "Failed to download video stream from YouTube URL. You can still attach a local video via Associate Authorized Video."
+
     def get_capabilities(self) -> YouTubeIngestionCapabilitiesResponse:
         auth_dir = self.settings.authorized_media_path
         auth_enabled = auth_dir is not None
+        ytdlp_enabled = self._resolve_ytdlp_binary() is not None
         methods = ["authorized_direct_media_url", "associate_local_video"]
+        if ytdlp_enabled:
+            methods.insert(0, "ytdlp_public_lecture")
         if auth_enabled:
             methods.insert(0, "authorized_local_library")
 
@@ -65,6 +179,7 @@ class YouTubeIngestionService:
             direct_stream_ingestion_supported=False,
             authorized_library_configured=auth_enabled,
             authorized_direct_media_url_supported=True,
+            ytdlp_ingestion_supported=ytdlp_enabled,
             supported_methods=methods,
             limitation_reason=self.DEFAULT_LIMITATION_REASON,
             fallback_method="associate_local_video",
@@ -549,6 +664,314 @@ class YouTubeIngestionService:
             return "Frame Extraction Completed"
         return "Video Preparing"
 
+    def start_youtube_download_ingestion(
+        self,
+        project_id: str,
+        request: YouTubeDownloadRequest,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> YouTubeProjectStatusResponse:
+        proj = self._find_project(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
+        if proj.backendVideoId:
+            return self.process_project(
+                project_id=project_id,
+                request=YouTubeProcessRequest(
+                    mode=request.mode,
+                    run_frame_extraction=request.auto_extract_frames,
+                    run_ocr=request.auto_run_ocr,
+                    generate_pdf=request.auto_generate_pdf,
+                ),
+                owner_user_id=owner_user_id,
+                enforce_owner=enforce_owner,
+            )
+
+        with _DOWNLOAD_LOCK:
+            if project_id in _ACTIVE_DOWNLOADS:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="A YouTube video download is already running for this lecture project.",
+                )
+
+        ytdlp_bin = self._resolve_ytdlp_binary()
+        if not ytdlp_bin:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Direct YouTube lecture download (yt-dlp) is disabled or not installed on the server.",
+            )
+
+        raw_url = (
+            (proj.youtubeMetadata.canonical_url if proj.youtubeMetadata else None)
+            or proj.youtubeUrl
+            or ""
+        ).strip()
+        yt_id = YouTubeService.extract_video_id(raw_url)
+        canonical_url = f"https://www.youtube.com/watch?v={yt_id}"
+
+        with _DOWNLOAD_LOCK:
+            _ACTIVE_DOWNLOADS.add(project_id)
+
+        self._write_download_state(
+            project_id,
+            {
+                "status": "queued",
+                "progress_percent": 0.0,
+                "message": "Queued public YouTube lecture download...",
+                "error": None,
+            },
+        )
+        _YT_DOWNLOAD_EXECUTOR.submit(
+            self._run_ytdlp_download_worker,
+            project_id,
+            yt_id,
+            canonical_url,
+            ytdlp_bin,
+            request,
+            owner_user_id or proj.ownerUserId,
+        )
+        return self.get_project_status(
+            project_id,
+            owner_user_id=owner_user_id,
+            enforce_owner=enforce_owner,
+        )
+
+    def _run_ytdlp_download_worker(
+        self,
+        project_id: str,
+        yt_id: str,
+        canonical_url: str,
+        ytdlp_bin: str,
+        request: YouTubeDownloadRequest,
+        owner_user_id: str | None,
+    ) -> None:
+        token = uuid4().hex[:10]
+        prefix = f"_yt_dl_{token}"
+        uploads_dir = self.settings.upload_path
+        out_template = str(uploads_dir / f"{prefix}.%(ext)s")
+        max_h = max(360, int(self.settings.ytdlp_max_height or 720))
+        if (request.quality or "").strip().lower() == "fast-preview":
+            max_h = min(max_h, 480)
+        primary_fmt = (
+            f"bestvideo[vcodec^=avc1][height<={max_h}][ext=mp4]/"
+            f"bestvideo[height<={max_h}][ext=mp4]/"
+            f"18/best[height<={max_h}][ext=mp4]/"
+            f"best[ext=mp4]/best"
+        )
+        fallback_fmt = f"best[height<={max_h}][ext=mp4]/18/best[ext=mp4]/best"
+
+        base_cmd = [
+            ytdlp_bin,
+            "--no-playlist",
+            "--no-warnings",
+            "--no-update",
+            "--newline",
+            "--progress",
+            "--force-ipv4",
+            "--retries",
+            "3",
+            "--fragment-retries",
+            "3",
+            "--max-filesize",
+            f"{self.settings.max_upload_size_mb}M",
+        ]
+        js_runtime = self._resolve_js_runtime_arg()
+        if js_runtime:
+            base_cmd.extend(["--js-runtimes", js_runtime])
+        ffmpeg_resolved = shutil.which(self.settings.ffmpeg_path.strip()) or (
+            self.settings.ffmpeg_path if Path(self.settings.ffmpeg_path).is_file() else None
+        )
+        if ffmpeg_resolved:
+            base_cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_resolved).resolve().parent)])
+
+        profiles = [
+            (
+                f"Starting YouTube download ({max_h}p MP4 visual stream)...",
+                [*base_cmd, "--concurrent-fragments", "4", "-f", primary_fmt, "-o", out_template, canonical_url],
+            ),
+            (
+                "Retrying YouTube download with compatible fallback stream...",
+                [
+                    *base_cmd,
+                    "--rm-cache-dir",
+                    "--extractor-args",
+                    "youtube:player_client=tv,web,android_vr",
+                    "--concurrent-fragments",
+                    "4",
+                    "-f",
+                    fallback_fmt,
+                    "-o",
+                    out_template,
+                    canonical_url,
+                ],
+            ),
+        ]
+
+        captured_lines: list[str] = []
+        downloaded_path: Path | None = None
+        succeeded = False
+        try:
+            for attempt_idx, (status_msg, cmd) in enumerate(profiles):
+                if attempt_idx > 0:
+                    for leftover in uploads_dir.glob(f"{prefix}*"):
+                        leftover.unlink(missing_ok=True)
+                    captured_lines.clear()
+
+                self._write_download_state(
+                    project_id,
+                    {
+                        "status": "downloading",
+                        "progress_percent": 1.0,
+                        "message": status_msg,
+                        "error": None,
+                    },
+                )
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                last_write = 0.0
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    ln = line.strip()
+                    if not ln:
+                        continue
+                    captured_lines.append(ln)
+                    if len(captured_lines) > 25:
+                        captured_lines.pop(0)
+                    m = _YTDLP_PROGRESS_RE.search(ln)
+                    if m:
+                        pct = max(1.0, min(99.0, float(m.group(1))))
+                        spd = m.group(2)
+                        now_m = time.monotonic()
+                        if (now_m - last_write) >= 0.75 or pct >= 99.0:
+                            last_write = now_m
+                            speed_txt = f" at {spd}" if spd else ""
+                            self._write_download_state(
+                                project_id,
+                                {
+                                    "status": "downloading",
+                                    "progress_percent": round(pct, 1),
+                                    "message": f"Downloading YouTube lecture ({pct:.1f}%{speed_txt})...",
+                                    "error": None,
+                                },
+                            )
+
+                ret = proc.wait(timeout=1800)
+                downloaded_path = None
+                for candidate in sorted(uploads_dir.glob(f"{prefix}.*")):
+                    if candidate.suffix.lower() in self.settings.allowed_extensions_set and candidate.is_file():
+                        downloaded_path = candidate
+                        break
+
+                if ret == 0 and downloaded_path is not None:
+                    succeeded = True
+                    break
+
+                logger.warning(
+                    "yt-dlp attempt %s failed for project %s (%s): %s",
+                    attempt_idx + 1,
+                    project_id,
+                    yt_id,
+                    captured_lines[-3:] if captured_lines else f"exit={ret}",
+                )
+                joined_lower = "\n".join(captured_lines).lower()
+                if any(k in joined_lower for k in ("private video", "members-only", "drm", "max-filesize")):
+                    break
+
+            if not succeeded or downloaded_path is None:
+                raise RuntimeError(self._format_ytdlp_error(captured_lines))
+
+            self._write_download_state(
+                project_id,
+                {
+                    "status": "preparing",
+                    "progress_percent": 100.0,
+                    "message": "Download complete. Inspecting & preparing lecture video...",
+                    "error": None,
+                },
+            )
+
+            fresh_proj = self._find_project(project_id)
+            raw_title = (fresh_proj.youtubeMetadata.title if fresh_proj.youtubeMetadata else fresh_proj.title) or yt_id
+            safe_title = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_title).strip("_")[:48] or "youtube_lecture"
+            orig_filename = f"{safe_title}_{yt_id}{downloaded_path.suffix.lower()}"
+
+            eff_quality = fresh_proj.quality
+            if request.quality:
+                try:
+                    eff_quality = ProcessingQualityEnum(request.quality)
+                except ValueError:
+                    pass
+
+            upload_res = self.video_service.ingest_local_source_path(
+                source_path=downloaded_path,
+                original_filename=orig_filename,
+                output_mode=fresh_proj.outputMode,
+                quality=eff_quality,
+                background_tasks=None,
+                preserve_intermediate_steps=fresh_proj.preserveIntermediateSteps,
+                auto_extract_frames=request.auto_extract_frames,
+                auto_run_ocr=request.auto_run_ocr,
+                auto_generate_pdf=request.auto_generate_pdf,
+                owner_user_id=owner_user_id or fresh_proj.ownerUserId,
+                move_source=True,
+            )
+            self._link_upload_to_project(
+                proj=fresh_proj,
+                upload_res=upload_res,
+                ingestion_label=upload_res.status.value,
+            )
+            self._write_download_state(
+                project_id,
+                {
+                    "status": "completed",
+                    "progress_percent": 100.0,
+                    "message": "YouTube lecture ready; extracting frames, running OCR, and generating PDF...",
+                    "error": None,
+                },
+            )
+        except Exception as exc:
+            err_msg = str(exc) or "YouTube video download failed."
+            logger.warning(
+                "YouTube download failed for project %s (%s): %s",
+                project_id,
+                yt_id,
+                err_msg,
+                exc_info=not isinstance(exc, RuntimeError),
+            )
+            self._write_download_state(
+                project_id,
+                {
+                    "status": "failed",
+                    "progress_percent": 0.0,
+                    "message": err_msg,
+                    "error": err_msg,
+                },
+            )
+            try:
+                fresh_proj = self._find_project(project_id)
+                fresh_proj.youtubeIngestionStatus = "download_failed"
+                fresh_proj.backendMessage = err_msg
+                self.project_service.upsert_project(
+                    fresh_proj,
+                    owner_user_id=fresh_proj.ownerUserId,
+                    enforce_owner=bool(fresh_proj.ownerUserId),
+                )
+            except Exception:
+                pass
+        finally:
+            for leftover in uploads_dir.glob(f"{prefix}*"):
+                leftover.unlink(missing_ok=True)
+            with _DOWNLOAD_LOCK:
+                _ACTIVE_DOWNLOADS.discard(project_id)
+
     def get_project_status(
         self,
         project_id: str,
@@ -564,29 +987,45 @@ class YouTubeIngestionService:
         yt_id = proj.youtubeVideoId or (
             proj.youtubeMetadata.video_id if proj.youtubeMetadata else None
         )
+        dl_state = self._read_download_state(project_id)
+        dl_status = str(dl_state.get("status")) if dl_state else None
+        dl_progress = float(dl_state.get("progress_percent") or 0.0) if dl_state else None
+        dl_message = dl_state.get("message") if dl_state else None
+        dl_error = dl_state.get("error") if dl_state else None
 
         if not proj.backendVideoId:
             has_auth_file = self._find_authorized_media_file(yt_id) is not None
             stage_label = self._derive_pipeline_stage_label(
                 proj.youtubeMetadata, None, None, None, None
             )
+            ingestion_st = (
+                "authorized_file_available"
+                if has_auth_file
+                else (
+                    "direct_ingestion_unavailable"
+                    if proj.youtubeMetadata
+                    else "metadata_pending"
+                )
+            )
+            if dl_status in {"queued", "downloading", "preparing"}:
+                ingestion_st = "downloading_youtube"
+                stage_label = "Preparing Video" if dl_status == "preparing" else "Downloading YouTube Video"
+            elif dl_status in {"failed", "interrupted"}:
+                ingestion_st = "download_failed"
+                stage_label = "YouTube Download Failed"
             return YouTubeProjectStatusResponse(
                 project_id=proj.id,
                 youtube_video_id=yt_id,
                 youtube_metadata=proj.youtubeMetadata,
                 direct_ingestion_supported=caps.direct_stream_ingestion_supported or has_auth_file,
                 authorized_library_configured=caps.authorized_library_configured,
-                youtube_ingestion_status=(
-                    "authorized_file_available"
-                    if has_auth_file
-                    else (
-                        "direct_ingestion_unavailable"
-                        if proj.youtubeMetadata
-                        else "metadata_pending"
-                    )
-                ),
+                youtube_ingestion_status=ingestion_st,
                 limitation_reason=caps.limitation_reason,
                 backend_video_id=None,
+                youtube_download_status=dl_status,
+                youtube_download_progress_percent=dl_progress,
+                youtube_download_message=dl_message,
+                youtube_download_error=dl_error,
                 pipeline_stage_label=stage_label,
                 pdf_ready=False,
             )
@@ -634,6 +1073,7 @@ class YouTubeIngestionService:
         )
 
         actual_pdf_ready = False
+        pdf_st = None
         if proj.backendVideoId:
             try:
                 from app.services.notes_job_service import NotesJobService
@@ -661,14 +1101,19 @@ class YouTubeIngestionService:
             video_metadata=video_meta,
             frame_extraction_status=frame_job,
             ocr_status=ocr_job,
+            pdf_status=pdf_st,
+            youtube_download_status=dl_status,
+            youtube_download_progress_percent=dl_progress,
+            youtube_download_message=dl_message,
+            youtube_download_error=dl_error,
             pipeline_stage_label=stage_label,
             pdf_ready=actual_pdf_ready,
         )
 
     def detach_project_video(self, project_id: str, delete_unshared_media: bool = True) -> YouTubeProjectStatusResponse:
         """Safely detach an associated video from a YouTube project while keeping YouTube metadata."""
-        import shutil
         proj = self._find_project(project_id)
+        self._download_status_path(project_id).unlink(missing_ok=True)
         old_vid = proj.backendVideoId
 
         if old_vid:

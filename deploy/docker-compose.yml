@@ -22,15 +22,39 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    env_file:
-      - ../backend/.env
     environment:
+      ENVIRONMENT: production
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      FRONTEND_BASE_URL: ${FRONTEND_BASE_URL:-http://localhost:3000}
       DATABASE_URL: postgresql+psycopg://boardverse:${POSTGRES_PASSWORD:-change-me-in-env}@postgres:5432/boardverse
-      AUTH_REQUIRED: "true"
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      FFMPEG_PATH: ffmpeg
+      FFPROBE_PATH: ffprobe
+      TESSERACT_PATH: tesseract
+      TESSDATA_DIR: assets/tessdata
+      YTDLP_PATH: yt-dlp
+      YTDLP_MAX_HEIGHT: ${YTDLP_MAX_HEIGHT:-720}
+      ENABLE_YTDLP_INGESTION: "true"
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USERNAME: ${SMTP_USERNAME:-}
+      SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+      SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      SMTP_USE_TLS: ${SMTP_USE_TLS:-true}
+      SMTP_USE_SSL: ${SMTP_USE_SSL:-false}
+      UPLOAD_DIR: /data/uploads
+      OUTPUT_DIR: /data/outputs
+      PREPARED_DIR: /data/outputs/prepared
+      FRAME_STORAGE_PATH: /data/frames
+      OCR_STORAGE_PATH: /data/ocr
+      NOTES_STORAGE_PATH: /data/outputs/notes
     volumes:
       - boardverse_media:/data
     ports:
-      - "127.0.0.1:8000:8000"
+      - "${BACKEND_BIND_PORT:-127.0.0.1:8000}:8000"
 
   frontend:
     build:
@@ -44,7 +68,7 @@ services:
     environment:
       BACKEND_INTERNAL_URL: http://backend:8000
     ports:
-      - "127.0.0.1:3000:3000"
+      - "${FRONTEND_BIND_PORT:-127.0.0.1:3000}:3000"
 
 volumes:
   boardverse_pgdata:

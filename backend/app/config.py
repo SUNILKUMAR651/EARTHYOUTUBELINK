@@ -27,6 +27,9 @@ class Settings(BaseSettings):
     ffprobe_path: str = "ffprobe"
     youtube_api_key: str = ""
     authorized_media_dir: str = ""
+    ytdlp_path: str = "yt-dlp"
+    ytdlp_max_height: int = 720
+    enable_ytdlp_ingestion: bool = False
 
     # Phase 4: Intelligent Frame Extraction configuration
     frame_auto_extract_on_upload: bool = True
@@ -36,7 +39,7 @@ class Settings(BaseSettings):
     frame_high_quality_sample_fps: float = 5.0
     frame_max_accuracy_sample_fps: float = 10.0
     frame_output_format: str = "png"
-    frame_png_compression: int = 4
+    frame_png_compression: int = 1
     frame_jpeg_quality: int = 95
     frame_thumbnail_width: int = 320
     frame_max_concurrent_jobs: int = 1
@@ -58,11 +61,12 @@ class Settings(BaseSettings):
     # Phase 5 & 5.1: Intelligent Board Region Detection, Preprocessing & Local OCR
     ocr_engine: str = "tesseract"
     tesseract_path: str = "tesseract"
+    tessdata_dir: str = "assets/tessdata"
     ocr_languages: str = "eng+hin"
     ocr_auto_run_after_extraction: bool = False
     ocr_confidence_threshold: float = 80.0
-    ocr_max_concurrent_jobs: int = 1
-    ocr_batch_size: int = 8
+    ocr_max_concurrent_jobs: int = 2
+    ocr_batch_size: int = 12
     ocr_storage_path: str = "ocr"
     ocr_processing_timeout_seconds: int = 3600
     ocr_enable_banner_exclusion: bool = True
@@ -188,6 +192,19 @@ class Settings(BaseSettings):
         raw_path = Path(raw)
         path = raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve()
         return path if path.is_dir() else None
+
+    @property
+    def resolved_tessdata_dir(self) -> Path | None:
+        candidates = []
+        raw = self.tessdata_dir.strip()
+        if raw:
+            raw_path = Path(raw)
+            candidates.append(raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve())
+        candidates.append((BACKEND_ROOT / "assets" / "tessdata").resolve())
+        for path in candidates:
+            if path.is_dir() and any(path.glob("*.traineddata")):
+                return path
+        return None
 
     @property
     def effective_smtp_from_email(self) -> str:

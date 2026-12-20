@@ -33,9 +33,12 @@ import {
   getPdfStatus,
   getVideoMetadata,
   getVideoProcessingStatus,
+  getYouTubeProjectStatus,
   retryFrameExtraction,
+  saveBackendProject,
   startFrameExtraction,
   startOcrProcessing,
+  startYouTubeDownloadAndProcess,
   uploadVideoToBackend,
   type BackendUploadResponse,
   type BackendVideoMetadata,
@@ -57,6 +60,7 @@ import type {
   SelectedVideoFile,
   VideoSourceType,
   YouTubeMetadataSummary,
+  YouTubeProjectStatusResponse,
 } from "@/types/project";
 
 interface NewProjectFormProps {
@@ -102,6 +106,19 @@ function mapStatusToDraftState(
   return "uploaded";
 }
 
+function normalizeAutoTitle(raw: string, fallback: string): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim().slice(0, 80).trim();
+  return cleaned.length >= 3 ? cleaned : fallback;
+}
+
+function deriveTitleFromFilename(fileName: string): string {
+  const baseName = fileName.replace(/\.[^/.]+$/, "");
+  return normalizeAutoTitle(
+    baseName,
+    normalizeAutoTitle(fileName, "Lecture Video")
+  );
+}
+
 export function NewProjectForm({
   sourceType,
   onChangeSourceType,
@@ -132,7 +149,7 @@ export function NewProjectForm({
   const subjectId = useId();
   const pollAbortRef = useRef<AbortController | null>(null);
 
-  const [title, setTitle] = useState("");
+  const [customTitle, setCustomTitle] = useState<string | null>(null);
   const [subject, setSubject] = useState("");
   const [formErrors, setFormErrors] = useState<string[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
@@ -163,6 +180,10 @@ export function NewProjectForm({
   );
   const [savedYoutubeProject, setSavedYoutubeProject] =
     useState<ProjectDraft | null>(null);
+  const [liveYtStatus, setLiveYtStatus] =
+    useState<YouTubeProjectStatusResponse | null>(null);
+  const [youtubeActionError, setYoutubeActionError] = useState<string | null>(null);
+  const [isYouTubeRetrying, setIsYouTubeRetrying] = useState(false);
 
   useEffect(() => {
     return () => {
@@ -170,9 +191,22 @@ export function NewProjectForm({
     };
   }, []);
 
+  const suggestedTitle =
+    sourceType === "youtube"
+      ? youtubeMetadata?.title
+        ? normalizeAutoTitle(
+            youtubeMetadata.title,
+            `YouTube Lecture (${youtubeMetadata.video_id})`
+          )
+        : ""
+      : selectedFile
+      ? deriveTitleFromFilename(selectedFile.name)
+      : "";
+  const displayedTitle = customTitle !== null ? customTitle : suggestedTitle;
+
   const handleReset = () => {
     pollAbortRef.current?.abort();
-    setTitle("");
+    setCustomTitle(null);
     setSubject("");
     setFormErrors([]);
     setUploadProgress(null);
@@ -183,6 +217,9 @@ export function NewProjectForm({
     setLiveOcrJob(null);
     setLivePdfJob(null);
     setSavedYoutubeProject(null);
+    setLiveYtStatus(null);
+    setYoutubeActionError(null);
+    setIsYouTubeRetrying(false);
     onClearFile();
     onChangeYoutubeUrl("", null);
     onChangeYoutubeMetadata(null);
@@ -375,6 +412,180 @@ export function NewProjectForm({
     }
   };
 
+  const applyYouTubeStatusUpdate = (
+    projectId: string,
+    ytSt: YouTubeProjectStatusResponse
+  ) => {
+    setLiveYtStatus(ytSt);
+    if (ytSt.frame_extraction_status) {
+      setLiveExtractionJob(ytSt.frame_extraction_status);
+    }
+    if (ytSt.ocr_status) {
+      setLiveOcrJob(ytSt.ocr_status);
+    }
+    if (ytSt.pdf_status) {
+      setLivePdfJob(ytSt.pdf_status);
+    }
+
+    const activeDl =
+      ytSt.youtube_download_status &&
+      ["queued", "downloading", "preparing"].includes(
+        ytSt.youtube_download_status
+      );
+    const patch: Partial<ProjectDraft> = {
+      youtubeIngestionStatus: ytSt.youtube_ingestion_status,
+      ...(ytSt.youtube_metadata ? { youtubeMetadata: ytSt.youtube_metadata } : {}),
+      ...(ytSt.backend_video_id ? { backendVideoId: ytSt.backend_video_id } : {}),
+      ...(ytSt.phase3_status
+        ? {
+            status: mapStatusToDraftState(ytSt.phase3_status),
+            backendStatus: ytSt.phase3_status,
+          }
+        : {}),
+      backendPhase: ytSt.pipeline_stage_label ?? "Downloading YouTube Video",
+      backendProgressPercent: activeDl
+        ? Math.round(ytSt.youtube_download_progress_percent ?? 0)
+        : (ytSt.phase3_progress_percent ?? undefined),
+      backendMessage:
+        ytSt.youtube_download_message ?? ytSt.phase3_message ?? undefined,
+      ...(ytSt.video_metadata ? { backendMetadata: ytSt.video_metadata } : {}),
+      ...(ytSt.frame_extraction_status
+        ? {
+            frameExtractionStatus: ytSt.frame_extraction_status.status,
+            frameExtractionRunId:
+              ytSt.frame_extraction_status.extraction_run_id ?? null,
+            frameCount:
+              ytSt.frame_extraction_status.summary?.selected_frame_count ??
+              (ytSt.frame_extraction_status.status === "extraction_completed"
+                ? ytSt.frame_extraction_status.selected_frame_count
+                : undefined),
+          }
+        : {}),
+      ...(ytSt.ocr_status
+        ? {
+            ocrStatus: ytSt.ocr_status.status,
+            ocrRunId: ytSt.ocr_status.ocr_run_id ?? null,
+            ocrProcessedCount: ytSt.ocr_status.processed_frames,
+            ocrSuccessCount: ytSt.ocr_status.successful_frames,
+            ocrFailedCount: ytSt.ocr_status.failed_frames,
+            ocrReviewCount: ytSt.ocr_status.review_required_frames,
+          }
+        : {}),
+      ...(ytSt.pdf_status
+        ? {
+            notesStatus: ytSt.pdf_status.status,
+            backendNotesStatus: ytSt.pdf_status.status,
+            backendNotesNotice: ytSt.pdf_status.current_activity,
+            backendNotesPdfReady: ytSt.pdf_ready ?? ytSt.pdf_status.pdf_ready,
+            latestPdfJobId: ytSt.pdf_status.latest_pdf?.pdf_job_id ?? null,
+            latestPdfMode:
+              ytSt.pdf_status.latest_pdf?.output_mode ??
+              ytSt.pdf_status.output_mode,
+            pdfOutdated: ytSt.pdf_status.is_outdated,
+          }
+        : {}),
+    };
+    onUpdateProject(projectId, patch);
+    setSavedYoutubeProject((prev) =>
+      prev && prev.id === projectId ? { ...prev, ...patch } : prev
+    );
+  };
+
+  const pollYouTubePipeline = async (
+    projectId: string,
+    signal: AbortSignal
+  ) => {
+    for (let attempt = 0; attempt < 900; attempt += 1) {
+      if (signal.aborted) return;
+      try {
+        const ytSt = await getYouTubeProjectStatus(projectId);
+        if (signal.aborted) return;
+        applyYouTubeStatusUpdate(projectId, ytSt);
+
+        if (
+          ytSt.youtube_download_status === "failed" ||
+          ytSt.youtube_download_status === "interrupted"
+        ) {
+          setYoutubeActionError(
+            ytSt.youtube_download_error ||
+              ytSt.youtube_download_message ||
+              "YouTube download failed."
+          );
+          break;
+        }
+        if (ytSt.phase3_status === "failed") {
+          setYoutubeActionError(
+            ytSt.phase3_message || "Video preparation failed."
+          );
+          break;
+        }
+
+        const extStatus = ytSt.frame_extraction_status?.status;
+        if (
+          extStatus === "failed" ||
+          extStatus === "cancelled" ||
+          extStatus === "interrupted"
+        ) {
+          setYoutubeActionError(
+            ytSt.frame_extraction_status?.error_detail ||
+              "Frame extraction stopped before completion."
+          );
+          break;
+        }
+
+        const ocrStatus = ytSt.ocr_status?.status;
+        if (
+          ocrStatus === "failed" ||
+          ocrStatus === "cancelled" ||
+          ocrStatus === "interrupted"
+        ) {
+          setYoutubeActionError(
+            ytSt.ocr_status?.error_detail || "OCR stopped before completion."
+          );
+          break;
+        }
+
+        const pdfStatus = ytSt.pdf_status?.status;
+        if (
+          ytSt.pdf_ready &&
+          ytSt.pdf_status?.latest_pdf &&
+          !ytSt.pdf_status.is_outdated
+        ) {
+          onExtractionUpdated?.();
+          break;
+        }
+        if (
+          pdfStatus === "failed" ||
+          pdfStatus === "cancelled" ||
+          pdfStatus === "interrupted"
+        ) {
+          setYoutubeActionError(
+            ytSt.pdf_status?.error_detail || "PDF generation failed."
+          );
+          break;
+        }
+      } catch {
+        if (signal.aborted) return;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1200));
+    }
+  };
+
+  const triggerYouTubeDownloadPipeline = async (targetDraft: ProjectDraft) => {
+    setYoutubeActionError(null);
+    const dlRes = await startYouTubeDownloadAndProcess(targetDraft.id, {
+      auto_extract_frames: true,
+      auto_run_ocr: true,
+      auto_generate_pdf: true,
+      quality,
+    });
+    applyYouTubeStatusUpdate(targetDraft.id, dlRes);
+    pollAbortRef.current?.abort();
+    const controller = new AbortController();
+    pollAbortRef.current = controller;
+    void pollYouTubePipeline(targetDraft.id, controller.signal);
+  };
+
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     setUploadResult(null);
@@ -382,10 +593,13 @@ export function NewProjectForm({
     setSavedYoutubeProject(null);
 
     const errors: string[] = [];
+    const manualTitle = customTitle?.trim() ?? "";
 
-    const titleCheck = validateProjectTitle(title);
-    if (!titleCheck.valid && titleCheck.error) {
-      errors.push(titleCheck.error);
+    if (manualTitle) {
+      const titleCheck = validateProjectTitle(manualTitle);
+      if (!titleCheck.valid && titleCheck.error) {
+        errors.push(titleCheck.error);
+      }
     }
 
     if (sourceType === "file") {
@@ -409,7 +623,9 @@ export function NewProjectForm({
     setUploadProgress(sourceType === "file" ? 0 : null);
 
     try {
-      if (sourceType === "file" && rawFile) {
+      if (sourceType === "file" && selectedFile && rawFile) {
+        const resolvedTitle =
+          manualTitle || deriveTitleFromFilename(selectedFile.name);
         const response = await uploadVideoToBackend(
           rawFile,
           outputMode,
@@ -433,7 +649,7 @@ export function NewProjectForm({
 
         const newDraft: ProjectDraft = {
           id: draftId,
-          title: title.trim(),
+          title: resolvedTitle,
           subject: subject.trim(),
           sourceType: "file",
           fileInfo: selectedFile,
@@ -475,7 +691,7 @@ export function NewProjectForm({
           message: response.message,
           metadata: response.metadata,
         });
-        setTitle("");
+        setCustomTitle(null);
         setSubject("");
         onClearFile();
 
@@ -498,6 +714,12 @@ export function NewProjectForm({
             : await fetchYouTubeMetadata(youtubeUrl.trim());
 
         onChangeYoutubeMetadata(meta);
+        const resolvedTitle =
+          manualTitle ||
+          normalizeAutoTitle(
+            meta.title,
+            `YouTube Lecture (${meta.video_id})`
+          );
 
         const newDraft: ProjectDraft = {
           id:
@@ -505,7 +727,7 @@ export function NewProjectForm({
             typeof crypto.randomUUID === "function"
               ? crypto.randomUUID()
               : `yt-${Date.now()}`,
-          title: title.trim(),
+          title: resolvedTitle,
           subject: subject.trim() || meta.channel_name,
           sourceType: "youtube",
           fileInfo: null,
@@ -523,10 +745,25 @@ export function NewProjectForm({
           youtubeMetadata: meta,
         };
 
-        onCreateProject(newDraft);
-        setSavedYoutubeProject(newDraft);
-        setTitle("");
+        setLiveYtStatus(null);
+        setYoutubeActionError(null);
+        const persistedDraft = await saveBackendProject(newDraft);
+        onCreateProject(persistedDraft);
+        setSavedYoutubeProject(persistedDraft);
+        setCustomTitle(null);
         setSubject("");
+
+        try {
+          await triggerYouTubeDownloadPipeline(persistedDraft);
+        } catch (dlErr) {
+          setYoutubeActionError(
+            dlErr instanceof ApiError
+              ? dlErr.message
+              : dlErr instanceof Error
+              ? dlErr.message
+              : "Could not start automatic YouTube video download."
+          );
+        }
       }
     } catch (error) {
       if (error instanceof ApiError) {
@@ -668,30 +905,40 @@ export function NewProjectForm({
               htmlFor={titleId}
               className="block text-sm font-medium text-slate-200"
             >
-              Project Title <span className="text-rose-400">*</span>
+              Project Title{" "}
+              <span className="text-slate-500 font-normal">
+                (Auto-filled if left blank)
+              </span>
             </label>
-            {sourceType === "youtube" && youtubeMetadata && !title.trim() && (
-              <button
-                type="button"
-                onClick={() => {
-                  setTitle(youtubeMetadata.title.slice(0, 80));
-                  if (formErrors.length > 0) setFormErrors([]);
-                }}
-                className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
-              >
-                Use YouTube Title
-              </button>
-            )}
+            {sourceType === "youtube" &&
+              youtubeMetadata &&
+              customTitle !== null &&
+              customTitle.trim() !==
+                normalizeAutoTitle(
+                  youtubeMetadata.title,
+                  `YouTube Lecture (${youtubeMetadata.video_id})`
+                ) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomTitle(null);
+                    if (formErrors.length > 0) setFormErrors([]);
+                  }}
+                  className="text-[11px] font-medium text-violet-300 hover:text-violet-200"
+                >
+                  Use YouTube Title
+                </button>
+              )}
           </div>
           <input
             id={titleId}
             type="text"
-            value={title}
+            value={displayedTitle}
             onChange={(e) => {
-              setTitle(e.target.value);
+              setCustomTitle(e.target.value);
               if (formErrors.length > 0) setFormErrors([]);
             }}
-            placeholder="e.g., Linear Algebra — Eigenvalues Lecture 4"
+            placeholder="Auto-filled from YouTube/video title, or type custom title"
             className="mt-1.5 w-full rounded-xl border border-slate-700/80 bg-[#080d1b] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-violet-500 focus:outline-none transition-colors"
           />
         </div>
@@ -1076,6 +1323,7 @@ export function NewProjectForm({
       )}
 
       {/* Saved YouTube Project + Official Metadata Confirmation */}
+      {/* Saved YouTube Project + Live Auto-Download & PDF Pipeline */}
       {savedYoutubeProject && savedYoutubeProject.youtubeMetadata && (
         <div
           role="status"
@@ -1091,7 +1339,7 @@ export function NewProjectForm({
               />
               <div className="space-y-1">
                 <p className="font-semibold text-white">
-                  YouTube Project Saved ({savedYoutubeProject.backendPhase})
+                  YouTube Lecture Pipeline ({liveYtStatus?.pipeline_stage_label ?? savedYoutubeProject.backendPhase})
                 </p>
                 <p className="text-xs font-medium text-slate-200">
                   {savedYoutubeProject.youtubeMetadata.title}
@@ -1111,7 +1359,7 @@ export function NewProjectForm({
                         ? `${formatDuration(
                             savedYoutubeProject.youtubeMetadata.duration_seconds
                           )}`
-                        : "Duration requires YOUTUBE_API_KEY"}
+                        : "Duration pending"}
                     </span>
                   </span>
                   <span>
@@ -1124,18 +1372,167 @@ export function NewProjectForm({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={onViewProjects}
-              className="self-start shrink-0 rounded-lg border border-blue-400/40 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-100 hover:bg-blue-500/30 transition-colors"
-            >
-              View in My Projects
-            </button>
+            <div className="flex flex-wrap items-center gap-2 self-start shrink-0">
+              {liveYtStatus?.pdf_ready &&
+                liveYtStatus.pdf_status?.latest_pdf &&
+                liveYtStatus.backend_video_id && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const vid = liveYtStatus.backend_video_id;
+                      const latest = liveYtStatus.pdf_status?.latest_pdf;
+                      if (!vid || !latest) return;
+                      void downloadPdfAuthenticated(
+                        vid,
+                        latest.pdf_job_id,
+                        latest.output_mode
+                      ).catch(() => {});
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/50 bg-emerald-500/25 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-500/35 transition-colors"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      Download Complete PDF ({liveYtStatus.pdf_status.latest_pdf.output_mode})
+                    </span>
+                  </button>
+                )}
+
+              {(youtubeActionError ||
+                liveYtStatus?.youtube_download_status === "failed" ||
+                liveYtStatus?.youtube_download_status === "interrupted") && (
+                <button
+                  type="button"
+                  disabled={isYouTubeRetrying}
+                  onClick={() => {
+                    if (!savedYoutubeProject) return;
+                    setIsYouTubeRetrying(true);
+                    void triggerYouTubeDownloadPipeline(savedYoutubeProject)
+                      .catch((err) => {
+                        setYoutubeActionError(
+                          err instanceof ApiError
+                            ? err.message
+                            : err instanceof Error
+                            ? err.message
+                            : "Retry failed."
+                        );
+                      })
+                      .finally(() => setIsYouTubeRetrying(false));
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-500/20 px-3 py-1.5 text-xs font-semibold text-amber-100 hover:bg-amber-500/30 disabled:opacity-50 transition-colors"
+                >
+                  {isYouTubeRetrying ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <RotateCcw className="h-3.5 w-3.5" />
+                  )}
+                  <span>Retry Download &amp; PDF</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onViewProjects}
+                className="rounded-lg border border-blue-400/40 bg-blue-500/20 px-3 py-1.5 text-xs font-semibold text-blue-100 hover:bg-blue-500/30 transition-colors"
+              >
+                View in My Projects
+              </button>
+            </div>
           </div>
 
-          <p className="text-xs text-amber-200">
-            {savedYoutubeProject.youtubeMetadata.message}
-          </p>
+          {liveYtStatus && (
+            <div className="space-y-2">
+              {liveYtStatus.youtube_download_status &&
+                ["queued", "downloading", "preparing"].includes(
+                  liveYtStatus.youtube_download_status
+                ) && (
+                  <div className="space-y-1">
+                    <div className="flex items-center justify-between text-xs text-cyan-200">
+                      <span>
+                        {liveYtStatus.youtube_download_message ??
+                          "Downloading YouTube lecture..."}
+                      </span>
+                      <span className="font-mono">
+                        {Math.round(
+                          liveYtStatus.youtube_download_progress_percent ?? 0
+                        )}
+                        %
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-slate-900">
+                      <div
+                        className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-violet-500 transition-all duration-300"
+                        style={{
+                          width: `${Math.min(
+                            100,
+                            Math.max(
+                              3,
+                              liveYtStatus.youtube_download_progress_percent ?? 5
+                            )
+                          )}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                {liveYtStatus.phase3_status && (
+                  <span className="rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-0.5 text-[11px] font-medium text-emerald-200">
+                    Phase 3: {liveYtStatus.phase3_status} ({liveYtStatus.phase3_progress_percent ?? 0}%)
+                  </span>
+                )}
+                {liveYtStatus.frame_extraction_status && (
+                  <FrameExtractionStatus
+                    status={liveYtStatus.frame_extraction_status.status}
+                    frameCount={
+                      liveYtStatus.frame_extraction_status.summary
+                        ?.selected_frame_count ??
+                      (liveYtStatus.frame_extraction_status.status ===
+                      "extraction_completed"
+                        ? liveYtStatus.frame_extraction_status
+                            .selected_frame_count
+                        : null)
+                    }
+                    progressPercent={
+                      liveYtStatus.frame_extraction_status.progress_percent
+                    }
+                  />
+                )}
+                {liveYtStatus.ocr_status &&
+                  liveYtStatus.ocr_status.status !== "awaiting_ocr" && (
+                    <span className="rounded-full border border-cyan-500/35 bg-cyan-500/15 px-2.5 py-0.5 text-[11px] font-medium text-cyan-200">
+                      OCR: {liveYtStatus.ocr_status.progress_percent.toFixed(0)}% (
+                      {liveYtStatus.ocr_status.processed_frames}/
+                      {liveYtStatus.ocr_status.total_frames})
+                    </span>
+                  )}
+                {liveYtStatus.pdf_status && (
+                  <span className="rounded-full border border-blue-500/35 bg-blue-500/15 px-2.5 py-0.5 text-[11px] font-medium text-blue-200">
+                    PDF:{" "}
+                    {liveYtStatus.pdf_ready &&
+                    !liveYtStatus.pdf_status.is_outdated
+                      ? "Ready"
+                      : `${liveYtStatus.pdf_status.progress_percent.toFixed(0)}% (${liveYtStatus.pdf_status.current_activity})`}
+                  </span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {youtubeActionError ? (
+            <p className="text-xs text-rose-200">
+              Download / Pipeline notice: {youtubeActionError}. You can retry above
+              or open this project in My Projects to upload the lecture file directly.
+            </p>
+          ) : (
+            <p className="text-xs text-blue-200">
+              {liveYtStatus?.pdf_ready && !liveYtStatus.pdf_status?.is_outdated
+                ? "Complete lecture PDF notes have been generated and are ready to download."
+                : liveYtStatus?.youtube_download_message ??
+                  liveYtStatus?.phase3_message ??
+                  savedYoutubeProject.youtubeMetadata.message}
+            </p>
+          )}
         </div>
       )}
 
@@ -1162,7 +1559,7 @@ export function NewProjectForm({
               <span>
                 {sourceType === "file"
                   ? "Uploading & Inspecting Video..."
-                  : "Fetching YouTube Metadata & Saving..."}
+                  : "Starting YouTube Lecture PDF Pipeline..."}
               </span>
             </>
           ) : (
@@ -1171,7 +1568,7 @@ export function NewProjectForm({
               <span>
                 {sourceType === "file"
                   ? "Upload Video & Save Project"
-                  : "Fetch Metadata & Save YouTube Project"}
+                  : "Fetch YouTube & Generate PDF"}
               </span>
             </>
           )}

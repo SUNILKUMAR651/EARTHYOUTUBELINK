@@ -1,6 +1,7 @@
 import functools
 import http.server
 import socketserver
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -236,3 +237,244 @@ def test_phase4_2_unified_youtube_pipeline_direct_media_association_and_dedup(tm
         assert res_repost.json()["fileInfo"] is None
     finally:
         app.dependency_overrides.clear()
+
+
+def test_youtube_ytdlp_ingest_to_pdf_pipeline(tmp_path: Path) -> None:
+    """Verify /ingest-youtube downloads via yt-dlp runner, runs Phase 3->4->5->6, and produces downloadable PDF."""
+    fake_ytdlp = tmp_path / "yt-dlp.exe"
+    fake_ytdlp.write_text("stub", encoding="utf-8")
+
+    # Disabled yt-dlp returns 503 cleanly
+    s_disabled = _test_settings(tmp_path, enable_ytdlp_ingestion=False, ytdlp_path=str(fake_ytdlp))
+    app.dependency_overrides[get_settings] = lambda: s_disabled
+    client = TestClient(app)
+    try:
+        yt_proj_id = "yt-phase42-ytdlp-1"
+        proj = {
+            "id": yt_proj_id,
+            "title": "Algebra YouTube Lecture",
+            "subject": "Math",
+            "sourceType": "youtube",
+            "youtubeUrl": "https://www.youtube.com/watch?v=e40N_MdZR4I",
+            "youtubeVideoId": "e40N_MdZR4I",
+            "outputMode": "board-exact",
+            "quality": "fast-preview",
+            "preserveIntermediateSteps": True,
+            "flagLowConfidence": True,
+            "createdAt": "2026-12-16T10:00:00Z",
+            "status": "metadata_retrieved",
+        }
+        assert client.post("/api/v1/projects", json=proj).status_code == 200
+        r_disabled = client.post(f"/api/v1/youtube/projects/{yt_proj_id}/ingest-youtube", json={})
+        assert r_disabled.status_code == 503
+    finally:
+        app.dependency_overrides.clear()
+
+    # Enabled yt-dlp downloads lecture, extracts frames, runs OCR, and builds a PDF
+    s = _test_settings(tmp_path, enable_ytdlp_ingestion=True, ytdlp_path=str(fake_ytdlp))
+    app.dependency_overrides[get_settings] = lambda: s
+    client = TestClient(app)
+    try:
+        caps = client.get("/api/v1/youtube/ingestion/capabilities").json()
+        assert caps["ytdlp_ingestion_supported"] is True
+
+        class _FakeProc:
+            def __init__(self, out_mp4: Path) -> None:
+                _make_board_lecture_mp4(out_mp4, seconds=2.5)
+                self.stdout = iter(["[download]  50.0% of 1.20MiB at 8.00MiB/s\n", "[download] 100.0% of 1.20MiB at 10.00MiB/s\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 0
+
+        real_popen = subprocess.Popen
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(fake_ytdlp):
+                out_idx = cmd.index("-o") + 1
+                out_mp4 = Path(cmd[out_idx].replace(".%(ext)s", ".mp4"))
+                return _FakeProc(out_mp4)
+            return real_popen(cmd, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=_fake_popen):
+            start_res = client.post(
+                f"/api/v1/youtube/projects/{yt_proj_id}/ingest-youtube",
+                json={"auto_extract_frames": True, "auto_run_ocr": True, "auto_generate_pdf": True},
+            )
+            assert start_res.status_code == 202, start_res.text
+
+            final_st = None
+            for _ in range(160):
+                st_res = client.get(f"/api/v1/youtube/projects/{yt_proj_id}/status")
+                assert st_res.status_code == 200
+                final_st = st_res.json()
+                assert final_st.get("youtube_download_status") != "failed", final_st.get("youtube_download_error")
+                if final_st.get("pdf_ready") and (final_st.get("pdf_status") or {}).get("latest_pdf"):
+                    break
+                time.sleep(0.25)
+
+        assert final_st is not None
+        assert final_st["pdf_ready"] is True
+        vid = final_st["backend_video_id"]
+        assert vid
+        pdf_job_id = final_st["pdf_status"]["latest_pdf"]["pdf_job_id"]
+        dl_pdf = client.get(f"/api/v1/notes/{vid}/pdf/download", params={"pdf_id": pdf_job_id})
+        assert dl_pdf.status_code == 200
+        assert dl_pdf.headers.get("content-type", "").startswith("application/pdf")
+        assert dl_pdf.content[:4] == b"%PDF"
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_youtube_ytdlp_403_retries_with_fallback_client_to_pdf(tmp_path: Path) -> None:
+    """Verify HTTP 403 on primary yt-dlp attempt automatically retries with fallback profile and succeeds."""
+    fake_ytdlp = tmp_path / "yt-dlp.exe"
+    fake_ytdlp.write_text("stub", encoding="utf-8")
+
+    s = _test_settings(tmp_path, enable_ytdlp_ingestion=True, ytdlp_path=str(fake_ytdlp))
+    app.dependency_overrides[get_settings] = lambda: s
+    client = TestClient(app)
+    try:
+        yt_proj_id = "yt-phase42-ytdlp-403-retry"
+        proj = {
+            "id": yt_proj_id,
+            "title": "Retry Fallback Lecture",
+            "subject": "Math",
+            "sourceType": "youtube",
+            "youtubeUrl": "https://www.youtube.com/watch?v=e40N_MdZR4I",
+            "youtubeVideoId": "e40N_MdZR4I",
+            "outputMode": "board-exact",
+            "quality": "fast-preview",
+            "preserveIntermediateSteps": True,
+            "flagLowConfidence": True,
+            "createdAt": "2026-12-16T10:00:00Z",
+            "status": "metadata_retrieved",
+        }
+        assert client.post("/api/v1/projects", json=proj).status_code == 200
+
+        seen_cmds: list[list[str]] = []
+        real_popen = subprocess.Popen
+
+        class _Fail403Proc:
+            def __init__(self) -> None:
+                self.stdout = iter(["ERROR: unable to download video data: HTTP Error 403: Forbidden\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 1
+
+        class _OkProc:
+            def __init__(self, out_mp4: Path) -> None:
+                _make_board_lecture_mp4(out_mp4, seconds=2.5)
+                self.stdout = iter(["[download] 100.0% of 1.00MiB at 10.00MiB/s\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(fake_ytdlp):
+                seen_cmds.append(list(cmd))
+                if len(seen_cmds) == 1:
+                    return _Fail403Proc()
+                out_idx = cmd.index("-o") + 1
+                out_mp4 = Path(cmd[out_idx].replace(".%(ext)s", ".mp4"))
+                return _OkProc(out_mp4)
+            return real_popen(cmd, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=_fake_popen):
+            start_res = client.post(
+                f"/api/v1/youtube/projects/{yt_proj_id}/ingest-youtube",
+                json={"auto_extract_frames": True, "auto_run_ocr": True, "auto_generate_pdf": True},
+            )
+            assert start_res.status_code == 202, start_res.text
+
+            final_st = None
+            for _ in range(160):
+                st_res = client.get(f"/api/v1/youtube/projects/{yt_proj_id}/status")
+                assert st_res.status_code == 200
+                final_st = st_res.json()
+                assert final_st.get("youtube_download_status") != "failed", final_st.get("youtube_download_error")
+                if final_st.get("pdf_ready") and (final_st.get("pdf_status") or {}).get("latest_pdf"):
+                    break
+                time.sleep(0.25)
+
+        assert len(seen_cmds) == 2
+        assert "--force-ipv4" in seen_cmds[0]
+        assert "youtube:player_client=tv,web,android_vr" in seen_cmds[1]
+        assert final_st is not None and final_st["pdf_ready"] is True
+    finally:
+        app.dependency_overrides.clear()
+
+
+def test_concurrent_video_metadata_and_project_store_atomic_writes(tmp_path: Path) -> None:
+    """Ensure concurrent status polling / project saves never corrupt .meta.json or projects_store.json."""
+    from concurrent.futures import ThreadPoolExecutor
+    from app.schemas.project_schema import ProjectDraftSchema
+    from app.services.project_service import ProjectService
+    from app.services.video_service import VideoService
+
+    s = _test_settings(tmp_path)
+    vsvc = VideoService(s)
+    psvc = ProjectService(s)
+
+    test_vid = "11111111-1111-4111-8111-111111111111"
+    mp4_path = s.upload_path / f"{test_vid}.mp4"
+    _make_board_lecture_mp4(mp4_path, seconds=1.2)
+    initial_record = {
+        "video_id": test_vid,
+        "original_filename": "race_lecture.mp4",
+        "stored_filename": f"{test_vid}.mp4",
+        "content_type": "video/mp4",
+        "file_size_bytes": mp4_path.stat().st_size,
+        "output_mode": "board-exact",
+        "quality": "fast-preview",
+        "status": "validating",
+        "processing_status": "validating",
+        "uploaded_at": "2026-12-20T05:00:00+00:00",
+        "prepared_available": False,
+        "preparation_note": "FFprobe metadata extracted. Starting FFmpeg preparation check...",
+    }
+    vsvc._write_metadata_file(test_vid, initial_record)
+
+    base_proj = ProjectDraftSchema(
+        id="proj-race-001",
+        title="Race Guard Lecture",
+        subject="Math",
+        sourceType="youtube",
+        youtubeUrl="https://www.youtube.com/watch?v=xuVP_YHGgkQ",
+        youtubeVideoId="xuVP_YHGgkQ",
+        outputMode="board-exact",
+        quality="balanced",
+        preserveIntermediateSteps=True,
+        flagLowConfidence=True,
+        createdAt="2026-12-20T05:00:00Z",
+        status="metadata_retrieved",
+    )
+
+    def writer_meta(i: int) -> None:
+        rec = dict(initial_record)
+        rec["preparation_note"] = f"Step {i} validating {'x' * ((i % 5) * 12)}"
+        vsvc._write_metadata_file(test_vid, rec)
+
+    def reader_list(_i: int) -> None:
+        # list_videos must ignore still-'validating' items rather than overwriting them concurrently
+        vsvc.list_videos()
+        data = vsvc._read_metadata_file(test_vid)
+        assert data["video_id"] == test_vid
+
+    def project_rw(i: int) -> None:
+        p = base_proj.model_copy(update={"backendMessage": f"poll-{i}-{'y' * ((i % 7) * 10)}"})
+        psvc.upsert_project(p)
+        psvc.list_projects()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        futs = []
+        for idx in range(40):
+            futs.append(pool.submit(writer_meta, idx))
+            futs.append(pool.submit(reader_list, idx))
+            futs.append(pool.submit(project_rw, idx))
+        for f in futs:
+            f.result()
+
+    # Final JSON files remain strictly valid after concurrent hammering
+    final_meta = vsvc._read_metadata_file(test_vid)
+    assert final_meta["status"] == "validating"
+    assert len(psvc.list_projects()) == 1

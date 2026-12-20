@@ -1,5 +1,7 @@
 import json
+import threading
 from pathlib import Path
+from uuid import uuid4
 
 from app.config import Settings
 from app.db.database import session_scope
@@ -12,6 +14,9 @@ from app.services.ocr_storage_service import OCRStorageService
 from app.services.video_service import VideoService
 
 
+_PROJECT_STORE_LOCK = threading.RLock()
+
+
 class ProjectService:
     """Lightweight JSON-backed project registry with idempotent recovery from backend uploads."""
 
@@ -20,25 +25,36 @@ class ProjectService:
         self.store_path = (self.settings.output_path / "projects_store.json").resolve()
 
     def _read_store(self) -> tuple[list[dict], list[str]]:
-        if not self.store_path.exists():
-            return [], []
-        try:
-            raw = json.loads(self.store_path.read_text(encoding="utf-8"))
-            projects = raw.get("projects", [])
-            dismissed = raw.get("dismissed_video_ids", [])
-            return (
-                projects if isinstance(projects, list) else [],
-                dismissed if isinstance(dismissed, list) else [],
-            )
-        except Exception:
-            return [], []
+        with _PROJECT_STORE_LOCK:
+            if not self.store_path.exists():
+                return [], []
+            try:
+                raw = json.loads(self.store_path.read_text(encoding="utf-8"))
+                projects = raw.get("projects", [])
+                dismissed = raw.get("dismissed_video_ids", [])
+                return (
+                    projects if isinstance(projects, list) else [],
+                    dismissed if isinstance(dismissed, list) else [],
+                )
+            except Exception:
+                return [], []
 
     def _write_store(self, projects: list[dict], dismissed_video_ids: list[str]) -> None:
         payload = {
             "projects": projects,
             "dismissed_video_ids": dismissed_video_ids,
         }
-        self.store_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        encoded = json.dumps(payload, indent=2)
+        with _PROJECT_STORE_LOCK:
+            self.store_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.store_path.with_name(f"{self.store_path.name}.{uuid4().hex[:8]}.tmp")
+            try:
+                tmp_path.write_text(encoded, encoding="utf-8")
+                tmp_path.replace(self.store_path)
+            except OSError:
+                self.store_path.write_text(encoded, encoding="utf-8")
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _build_project_from_video(video: VideoMetadataResponse) -> ProjectDraftSchema:
@@ -183,6 +199,17 @@ class ProjectService:
         )
 
     def list_projects(
+        self,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> list[ProjectDraftSchema]:
+        with _PROJECT_STORE_LOCK:
+            return self._list_projects_unlocked(
+                owner_user_id=owner_user_id,
+                enforce_owner=enforce_owner,
+            )
+
+    def _list_projects_unlocked(
         self,
         owner_user_id: str | None = None,
         enforce_owner: bool = False,
@@ -397,6 +424,19 @@ class ProjectService:
         owner_user_id: str | None = None,
         enforce_owner: bool = False,
     ) -> ProjectDraftSchema:
+        with _PROJECT_STORE_LOCK:
+            return self._upsert_project_unlocked(
+                project,
+                owner_user_id=owner_user_id,
+                enforce_owner=enforce_owner,
+            )
+
+    def _upsert_project_unlocked(
+        self,
+        project: ProjectDraftSchema,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> ProjectDraftSchema:
         from fastapi import HTTPException, status as http_status
 
         stored_raw, dismissed_ids = self._read_store()
@@ -544,6 +584,19 @@ class ProjectService:
         owner_user_id: str | None = None,
         enforce_owner: bool = False,
     ) -> dict:
+        with _PROJECT_STORE_LOCK:
+            return self._delete_project_unlocked(
+                project_id,
+                owner_user_id=owner_user_id,
+                enforce_owner=enforce_owner,
+            )
+
+    def _delete_project_unlocked(
+        self,
+        project_id: str,
+        owner_user_id: str | None = None,
+        enforce_owner: bool = False,
+    ) -> dict:
         from fastapi import HTTPException, status as http_status
 
         stored_raw, dismissed_ids = self._read_store()
@@ -598,6 +651,7 @@ class ProjectService:
         enforce_owner: bool = False,
     ) -> list[ProjectDraftSchema]:
         """Clear dismissed upload flags so owned backend videos in uploads/ appear in My Projects."""
-        stored_raw, _ = self._read_store()
-        self._write_store(stored_raw, [])
+        with _PROJECT_STORE_LOCK:
+            stored_raw, _ = self._read_store()
+            self._write_store(stored_raw, [])
         return self.list_projects(owner_user_id=owner_user_id, enforce_owner=enforce_owner)

@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
 
 from app.schemas.frame_schema import ExtractionJobStatusResponse
+from app.schemas.notes_schema import PDFJobStatusResponse
 from app.schemas.ocr_schema import OCRJobStatusResponse
 from app.schemas.video_schema import VideoMetadataResponse, VideoUploadResponse
 
@@ -42,6 +43,7 @@ class YouTubeIngestionCapabilitiesResponse(BaseModel):
     direct_stream_ingestion_supported: bool = False
     authorized_library_configured: bool = False
     authorized_direct_media_url_supported: bool = True
+    ytdlp_ingestion_supported: bool = False
     supported_methods: list[str]
     unified_pipeline_stages: list[str] = Field(
         default_factory=lambda: [
@@ -78,6 +80,14 @@ class YouTubeProcessRequest(BaseModel):
     force_reprocess: bool = Field(default=False)
 
 
+class YouTubeDownloadRequest(BaseModel):
+    auto_extract_frames: bool = Field(default=True)
+    auto_run_ocr: bool = Field(default=True)
+    auto_generate_pdf: bool = Field(default=True)
+    mode: str | None = Field(default=None)
+    quality: str | None = Field(default=None)
+
+
 class YouTubeIngestionResponse(BaseModel):
     project_id: str
     youtube_video_id: str | None = None
@@ -108,5 +118,10 @@ class YouTubeProjectStatusResponse(BaseModel):
     video_metadata: VideoMetadataResponse | None = None
     frame_extraction_status: ExtractionJobStatusResponse | None = None
     ocr_status: OCRJobStatusResponse | None = None
+    pdf_status: PDFJobStatusResponse | None = None
+    youtube_download_status: str | None = None
+    youtube_download_progress_percent: float | None = None
+    youtube_download_message: str | None = None
+    youtube_download_error: str | None = None
     pipeline_stage_label: str = "Metadata Available"
     pdf_ready: bool = False

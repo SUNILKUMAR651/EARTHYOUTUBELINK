@@ -42,6 +42,12 @@ class FrameSamplingService:
 
         if custom_sample_fps is not None:
             base_fps = min(effective_source_fps, float(custom_sample_fps))
+            if duration_seconds > 2400.0:
+                base_fps = min(base_fps, 0.25)
+            elif duration_seconds > 900.0:
+                base_fps = min(base_fps, 0.33)
+            elif duration_seconds > 180.0:
+                base_fps = min(base_fps, 0.50)
             burst_fps = min(effective_source_fps, max(base_fps * 1.8, base_fps + 2.0))
             burst_window = 0.9
             burst_cooldown = 1.6
@@ -59,6 +65,12 @@ class FrameSamplingService:
             sensitivity = 0.7
         elif mode == ExtractionModeEnum.HIGH_QUALITY:
             target = self.settings.frame_high_quality_sample_fps
+            if duration_seconds > 2400.0:
+                target = min(target, 0.75)
+            elif duration_seconds > 900.0:
+                target = min(target, 1.0)
+            elif duration_seconds > 180.0:
+                target = min(target, 1.5)
             base_fps = min(effective_source_fps, target)
             burst_fps = min(effective_source_fps, max(target * 2.0, 10.0))
             burst_window = 1.0
@@ -67,6 +79,12 @@ class FrameSamplingService:
             sensitivity = 0.82
         else:
             target = self.settings.frame_balanced_sample_fps
+            if duration_seconds > 2400.0:
+                target = min(target, 0.35)
+            elif duration_seconds > 900.0:
+                target = min(target, 0.50)
+            elif duration_seconds > 180.0:
+                target = min(target, 0.85)
             base_fps = min(effective_source_fps, target)
             burst_fps = min(effective_source_fps, max(target * 2.0, 4.0))
             burst_window = 0.9

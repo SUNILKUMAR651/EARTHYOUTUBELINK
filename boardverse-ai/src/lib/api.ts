@@ -99,9 +99,17 @@ export interface AuthSessionResponse {
 
 export function getApiBaseUrl(): string {
   const configured = process.env.NEXT_PUBLIC_API_BASE_URL?.trim();
-  const base =
-    configured && configured.length > 0 ? configured : DEFAULT_API_BASE_URL;
-  return base.replace(/\/+$/, "");
+  if (configured && configured.length > 0) {
+    return configured.replace(/\/+$/, "");
+  }
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return `${window.location.protocol}//${host}:8000/api/v1`;
+    }
+    return `${window.location.origin}/api/v1`;
+  }
+  return DEFAULT_API_BASE_URL;
 }
 
 export function resolveBackendAssetUrl(apiRelativePath: string): string {
@@ -116,7 +124,10 @@ export function resolveBackendAssetUrl(apiRelativePath: string): string {
     }
     return `${baseUrl}/${apiRelativePath}`;
   } catch {
-    return apiRelativePath;
+    if (apiRelativePath.startsWith("/")) {
+      return apiRelativePath;
+    }
+    return `${baseUrl}/${apiRelativePath}`;
   }
 }
 
@@ -396,7 +407,7 @@ function sendMultipartWithProgress<T>(
       if (token) {
         xhr.setRequestHeader("Authorization", `Bearer ${token}`);
       }
-      xhr.timeout = 180000;
+      xhr.timeout = 1800000;
 
       xhr.upload.onprogress = (event) => {
         if (!onProgress) return;
@@ -712,6 +723,27 @@ export async function getYouTubeProjectStatus(
     `/youtube/projects/${encodeURIComponent(projectId)}/status`,
     { method: "GET", cache: "no-store" },
     10000
+  );
+}
+
+export async function startYouTubeDownloadAndProcess(
+  projectId: string,
+  payload: {
+    auto_extract_frames?: boolean;
+    auto_run_ocr?: boolean;
+    auto_generate_pdf?: boolean;
+    mode?: string;
+    quality?: string;
+  } = {}
+): Promise<YouTubeProjectStatusResponse> {
+  return requestJson<YouTubeProjectStatusResponse>(
+    `/youtube/projects/${encodeURIComponent(projectId)}/ingest-youtube`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    },
+    30000
   );
 }
 

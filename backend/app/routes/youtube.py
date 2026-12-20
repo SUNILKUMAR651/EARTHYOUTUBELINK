@@ -1,4 +1,4 @@
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, UploadFile, status
 
 from app.config import Settings, get_settings
 from app.dependencies.auth import assert_project_access, require_authenticated_user
@@ -6,6 +6,7 @@ from app.schemas.auth_schema import UserProfileSchema
 from app.schemas.video_schema import OutputModeEnum, ProcessingQualityEnum
 from app.schemas.youtube_schema import (
     YouTubeDirectMediaRequest,
+    YouTubeDownloadRequest,
     YouTubeIngestionCapabilitiesResponse,
     YouTubeIngestionResponse,
     YouTubeMetadataRequest,
@@ -75,6 +76,28 @@ def start_youtube_project_ingestion(
     return service.start_authorized_ingestion(
         project_id=project_id,
         background_tasks=background_tasks,
+        owner_user_id=user.id if user else None,
+        enforce_owner=user is not None,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/ingest-youtube",
+    response_model=YouTubeProjectStatusResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Download a public YouTube lecture via yt-dlp and run the full Video -> Frames -> OCR -> PDF pipeline",
+)
+def ingest_youtube_via_ytdlp(
+    project_id: str,
+    payload: YouTubeDownloadRequest | None = None,
+    user: UserProfileSchema | None = Depends(require_authenticated_user),
+    settings: Settings = Depends(get_settings),
+    service: YouTubeIngestionService = Depends(get_youtube_ingestion_service),
+) -> YouTubeProjectStatusResponse:
+    assert_project_access(settings, user, project_id)
+    return service.start_youtube_download_ingestion(
+        project_id=project_id,
+        request=payload or YouTubeDownloadRequest(),
         owner_user_id=user.id if user else None,
         enforce_owner=user is not None,
     )

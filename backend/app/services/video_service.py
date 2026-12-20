@@ -1,6 +1,7 @@
 import json
 import logging
 import shutil
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -32,6 +33,7 @@ from app.utils.file_utils import (
 from app.utils.security_utils import validate_public_http_url
 
 logger = logging.getLogger(__name__)
+_VIDEO_META_LOCK = threading.RLock()
 
 STATUS_PROGRESS_MAP: dict[VideoProcessingStatusEnum, tuple[int, str]] = {
     VideoProcessingStatusEnum.UPLOADED: (25, "Phase 3 (File Uploaded)"),
@@ -63,16 +65,27 @@ class VideoService:
     def _read_metadata_file(self, video_id: str) -> dict:
         safe_id = validate_video_id(video_id)
         meta_path = self._meta_path(safe_id)
-        if not meta_path.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"No uploaded video found for video_id '{safe_id}'.",
-            )
-        return json.loads(meta_path.read_text(encoding="utf-8"))
+        with _VIDEO_META_LOCK:
+            if not meta_path.exists():
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"No uploaded video found for video_id '{safe_id}'.",
+                )
+            return json.loads(meta_path.read_text(encoding="utf-8"))
 
     def _write_metadata_file(self, video_id: str, payload: dict) -> None:
         meta_path = self._meta_path(video_id)
-        meta_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        encoded = json.dumps(payload, indent=2)
+        with _VIDEO_META_LOCK:
+            meta_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = meta_path.with_name(f"{meta_path.name}.{uuid4().hex[:8]}.tmp")
+            try:
+                tmp_path.write_text(encoded, encoding="utf-8")
+                tmp_path.replace(meta_path)
+            except OSError:
+                meta_path.write_text(encoded, encoding="utf-8")
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
     @staticmethod
     def _build_metadata_response(data: dict) -> VideoMetadataResponse | None:
@@ -173,9 +186,10 @@ class VideoService:
         auto_run_ocr: bool | None = None,
         auto_generate_pdf: bool = False,
         owner_user_id: str | None = None,
+        move_source: bool = False,
     ) -> VideoUploadResponse:
         """
-        Copy a verified authorized local video file into managed upload storage and
+        Copy or move a verified authorized local video file into managed upload storage and
         trigger the existing Phase 3 preparation + automatic Phase 4 frame extraction.
         """
         ext = Path(original_filename).suffix.lower() or source_path.suffix.lower()
@@ -202,7 +216,13 @@ class VideoService:
         video_id = str(uuid4())
         stored_filename = f"{video_id}{ext}"
         dest_path = resolve_safe_upload_path(self.settings.upload_path, stored_filename)
-        shutil.copy2(source_path, dest_path)
+        if move_source:
+            try:
+                source_path.replace(dest_path)
+            except OSError:
+                shutil.move(str(source_path), str(dest_path))
+        else:
+            shutil.copy2(source_path, dest_path)
 
         mime_map = {
             ".mp4": "video/mp4",
@@ -552,13 +572,18 @@ class VideoService:
         )
         from app.services.frame_job_service import FrameJobService
 
-        mode = normalize_extraction_mode(record.get("quality"))
+        raw_quality = str(record.get("quality") or "").strip().lower()
+        mode = normalize_extraction_mode(raw_quality)
         req = FrameExtractionRequest(
             mode=mode.value,
+            custom_sample_fps=1.0 if raw_quality == "fast-preview" else None,
             preserve_intermediate_steps=bool(
                 record.get("preserve_intermediate_steps", True)
             ),
-            conservative_duplicate_filtering=True,
+            conservative_duplicate_filtering=(
+                raw_quality != "fast-preview"
+                or float(record.get("duration_seconds") or 0.0) <= 180.0
+            ),
             preserve_pre_erasure_frames=True,
             output_format=self.settings.frame_output_format,
             auto_run_ocr=record.get("auto_run_ocr"),
@@ -654,6 +679,17 @@ class VideoService:
         if not stored_filename or not video_id:
             return record
 
+        with _VIDEO_META_LOCK:
+            try:
+                latest = self._read_metadata_file(video_id)
+                if self._build_metadata_response(latest) is not None:
+                    return latest
+                if latest.get("status") != VideoProcessingStatusEnum.UPLOADED.value:
+                    return latest
+                record = latest
+            except HTTPException:
+                return record
+
         video_path = resolve_safe_upload_path(
             self.settings.upload_path, stored_filename
         )
@@ -661,25 +697,34 @@ class VideoService:
             return record
 
         probe_meta = self.ffmpeg_service.extract_and_validate_metadata(video_path)
-        record.update(
-            {
-                "duration_seconds": probe_meta.duration_seconds,
-                "width": probe_meta.width,
-                "height": probe_meta.height,
-                "resolution": probe_meta.resolution,
-                "frame_rate": probe_meta.frame_rate,
-                "frame_rate_raw": probe_meta.frame_rate_raw,
-                "video_codec": probe_meta.video_codec,
-                "audio_codec": probe_meta.audio_codec,
-                "pixel_format": probe_meta.pixel_format,
-                "file_format": probe_meta.file_format,
-                "status": VideoProcessingStatusEnum.METADATA_EXTRACTED.value,
-                "processing_status": VideoProcessingStatusEnum.METADATA_EXTRACTED.value,
-                "prepared_available": bool(record.get("prepared_available", False)),
-                "preparation_note": "FFprobe metadata extracted from existing Phase 2 upload.",
-            }
-        )
-        self._write_metadata_file(video_id, record)
+        with _VIDEO_META_LOCK:
+            try:
+                latest = self._read_metadata_file(video_id)
+                if self._build_metadata_response(latest) is not None:
+                    return latest
+                record = latest
+            except HTTPException:
+                return record
+
+            record.update(
+                {
+                    "duration_seconds": probe_meta.duration_seconds,
+                    "width": probe_meta.width,
+                    "height": probe_meta.height,
+                    "resolution": probe_meta.resolution,
+                    "frame_rate": probe_meta.frame_rate,
+                    "frame_rate_raw": probe_meta.frame_rate_raw,
+                    "video_codec": probe_meta.video_codec,
+                    "audio_codec": probe_meta.audio_codec,
+                    "pixel_format": probe_meta.pixel_format,
+                    "file_format": probe_meta.file_format,
+                    "status": VideoProcessingStatusEnum.METADATA_EXTRACTED.value,
+                    "processing_status": VideoProcessingStatusEnum.METADATA_EXTRACTED.value,
+                    "prepared_available": bool(record.get("prepared_available", False)),
+                    "preparation_note": "FFprobe metadata extracted from existing Phase 2 upload.",
+                }
+            )
+            self._write_metadata_file(video_id, record)
 
         if run_prep:
             self.run_preparation(video_id)
@@ -762,7 +807,8 @@ class VideoService:
         items: list[VideoMetadataResponse] = []
         for meta_file in self.settings.upload_path.glob("*.meta.json"):
             try:
-                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                with _VIDEO_META_LOCK:
+                    data = json.loads(meta_file.read_text(encoding="utf-8"))
                 if enforce_owner and data.get("owner_user_id") != owner_user_id:
                     continue
                 stored_filename = data.get("stored_filename")
@@ -773,7 +819,10 @@ class VideoService:
                 )
                 if not video_path.exists():
                     continue
-                if self._build_metadata_response(data) is None:
+                if (
+                    self._build_metadata_response(data) is None
+                    and data.get("status") == VideoProcessingStatusEnum.UPLOADED.value
+                ):
                     data = self._ensure_metadata_for_legacy_upload(data, run_prep=True)
                 meta_res = self._build_metadata_response(data)
                 if meta_res is not None:

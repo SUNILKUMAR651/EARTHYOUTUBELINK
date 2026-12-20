@@ -231,6 +231,7 @@ export interface YouTubeIngestionCapabilities {
   direct_stream_ingestion_supported: boolean;
   authorized_library_configured: boolean;
   authorized_direct_media_url_supported?: boolean;
+  ytdlp_ingestion_supported?: boolean;
   supported_methods: string[];
   unified_pipeline_stages?: string[];
   limitation_reason: string;
@@ -279,6 +280,11 @@ export interface YouTubeProjectStatusResponse {
   video_metadata?: VideoMetadataSummary | null;
   frame_extraction_status?: ExtractionJobStatusResponse | null;
   ocr_status?: OCRJobStatusResponse | null;
+  pdf_status?: PDFJobStatusResponse | null;
+  youtube_download_status?: string | null;
+  youtube_download_progress_percent?: number | null;
+  youtube_download_message?: string | null;
+  youtube_download_error?: string | null;
   pipeline_stage_label?: string;
   pdf_ready?: boolean;
 }

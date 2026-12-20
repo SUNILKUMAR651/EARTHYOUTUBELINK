@@ -5,11 +5,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    nodejs \
     tesseract-ocr \
     tesseract-ocr-eng \
     tesseract-ocr-hin \
     fonts-noto-core \
     fonts-dejavu-core \
+    libgomp1 \
     libgl1 \
     libglib2.0-0 \
     curl \
@@ -23,7 +25,7 @@ RUN pip install --no-cache-dir --upgrade pip \
 
 COPY backend/ ./
 
-RUN mkdir -p /data/uploads /data/outputs /data/frames /data/ocr
+RUN mkdir -p /data/uploads /data/outputs /data/outputs/prepared /data/outputs/notes /data/frames /data/ocr
 
 EXPOSE 8000
 

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -75,7 +76,17 @@ class ImagePreprocessingService:
         blur = cv2.GaussianBlur(gray, (0, 0), sigmaX=1.05)
         return cv2.addWeighted(gray, 1.28, blur, -0.28, 0)
 
-    def prepare_variants(self, board_bgr: np.ndarray) -> PreprocessingResult:
+    def _prepare_context(
+        self, board_bgr: np.ndarray
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        Literal["light_board", "dark_board", "mixed"],
+        float,
+        bool,
+        np.ndarray,
+        cv2.CLAHE,
+    ]:
         if board_bgr is None or board_bgr.size == 0:
             raise ValueError("Empty board image supplied to preprocessing.")
 
@@ -109,62 +120,94 @@ class ImagePreprocessingService:
             working_bgr = self._rotate_safe(working_bgr, deskew_angle, fill_bgr)
             gray_raw = cv2.cvtColor(working_bgr, cv2.COLOR_BGR2GRAY)
 
-        denoised = cv2.bilateralFilter(gray_raw, d=5, sigmaColor=28, sigmaSpace=28)
         clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        clahe_gray = self._safe_sharpen(clahe.apply(denoised))
+        return working_bgr, gray_raw, polarity, deskew_angle, upscaled, clahe
 
-        variants: list[PreprocessedVariant] = []
+    def prepare_primary_and_lazy_fallbacks(
+        self, board_bgr: np.ndarray
+    ) -> tuple[PreprocessingResult, Callable[[], list[PreprocessedVariant]]]:
+        """
+        Compute only the primary OCR-ready variant upfront; secondary variants are built
+        lazily only if primary OCR confidence is below threshold.
+        """
+        working_bgr, gray_raw, polarity, deskew_angle, upscaled, clahe = self._prepare_context(board_bgr)
 
         if polarity == "dark_board":
-            # Variant 1: Max-Channel Luminance Inverted (keeps bright blue/cyan/yellow/green/white ink equally sharp)
             max_chan = np.max(working_bgr, axis=2)
             max_smooth = cv2.bilateralFilter(max_chan, d=5, sigmaColor=24, sigmaSpace=24)
             inv_max = cv2.bitwise_not(self._safe_sharpen(clahe.apply(max_smooth)))
-            # Normalize slightly so clean dark background -> pure bright canvas without noisy specks
             inv_max_clean = np.clip((inv_max.astype(np.int16) - 10) * 1.08, 0, 255).astype(np.uint8)
-            variants.append(PreprocessedVariant("dark_board_maxchannel_inverted", inv_max_clean))
+            primary_var = PreprocessedVariant("dark_board_maxchannel_inverted", inv_max_clean)
+            candidate_names = [
+                "dark_board_maxchannel_inverted",
+                "dark_board_inverted",
+                "dark_board_otsu",
+            ]
 
-            # Variant 2: Classic Inverted CLAHE Gray
-            inv = cv2.bitwise_not(clahe_gray)
-            variants.append(PreprocessedVariant("dark_board_inverted", self._safe_sharpen(inv)))
-
-            # Variant 3: Clean Otsu Thresholding on Max-Channel Inverted
-            blurred_max = cv2.GaussianBlur(inv_max_clean, (3, 3), 0)
-            _, otsu_img = cv2.threshold(blurred_max, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            variants.append(PreprocessedVariant("dark_board_otsu", otsu_img))
+            def _build_fallbacks() -> list[PreprocessedVariant]:
+                denoised = cv2.bilateralFilter(gray_raw, d=5, sigmaColor=28, sigmaSpace=28)
+                clahe_gray = self._safe_sharpen(clahe.apply(denoised))
+                inv = cv2.bitwise_not(clahe_gray)
+                blurred_max = cv2.GaussianBlur(inv_max_clean, (3, 3), 0)
+                _, otsu_img = cv2.threshold(blurred_max, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                return [
+                    PreprocessedVariant("dark_board_inverted", self._safe_sharpen(inv)),
+                    PreprocessedVariant("dark_board_otsu", otsu_img),
+                ]
         else:
-            # Variant 1: Clean CLAHE Gray
-            variants.append(PreprocessedVariant("clean_gray_clahe", clahe_gray))
+            denoised = cv2.bilateralFilter(gray_raw, d=5, sigmaColor=28, sigmaSpace=28)
+            clahe_gray = self._safe_sharpen(clahe.apply(denoised))
+            primary_var = PreprocessedVariant("clean_gray_clahe", clahe_gray)
+            candidate_names = [
+                "clean_gray_clahe",
+                "color_ink_enhanced",
+                "light_board_otsu",
+            ]
 
-            # Variant 2: Colored Marker / Chalk Ink Enhanced (preserves red/blue/green marker strokes)
-            hsv = cv2.cvtColor(working_bgr, cv2.COLOR_BGR2HSV)
-            sat = hsv[:, :, 1]
-            val = hsv[:, :, 2]
-            colored_ink = np.clip(val.astype(np.int16) - (sat.astype(np.int16) // 2), 0, 255).astype(np.uint8)
-            color_enhanced = self._safe_sharpen(clahe.apply(cv2.bilateralFilter(colored_ink, 5, 26, 26)))
-            variants.append(PreprocessedVariant("color_ink_enhanced", color_enhanced))
+            def _build_fallbacks() -> list[PreprocessedVariant]:
+                hsv = cv2.cvtColor(working_bgr, cv2.COLOR_BGR2HSV)
+                sat = hsv[:, :, 1]
+                val = hsv[:, :, 2]
+                colored_ink = np.clip(val.astype(np.int16) - (sat.astype(np.int16) // 2), 0, 255).astype(np.uint8)
+                color_enhanced = self._safe_sharpen(clahe.apply(cv2.bilateralFilter(colored_ink, 5, 26, 26)))
+                blurred = cv2.GaussianBlur(denoised, (3, 3), 0)
+                _, otsu_img = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+                return [
+                    PreprocessedVariant("color_ink_enhanced", color_enhanced),
+                    PreprocessedVariant("light_board_otsu", otsu_img),
+                ]
 
-            # Variant 3: Clean Otsu Threshold
-            blurred = cv2.GaussianBlur(denoised, (3, 3), 0)
-            _, otsu_img = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-            variants.append(PreprocessedVariant("light_board_otsu", otsu_img))
-
-        primary = variants[0].image
+        primary = primary_var.image
         ph, pw = primary.shape[:2]
         meta = PreprocessingMetadata(
-            selected_variant=variants[0].name,
+            selected_variant=primary_var.name,
             board_polarity=polarity,
             deskew_angle_degrees=deskew_angle,
             upscaled=upscaled,
             processed_width=pw,
             processed_height=ph,
-            candidates_evaluated=[v.name for v in variants],
+            candidates_evaluated=candidate_names,
         )
+        return (
+            PreprocessingResult(
+                primary_image=primary,
+                variants=[primary_var],
+                board_polarity=polarity,
+                deskew_angle_degrees=deskew_angle,
+                upscaled=upscaled,
+                metadata=meta,
+            ),
+            _build_fallbacks,
+        )
+
+    def prepare_variants(self, board_bgr: np.ndarray) -> PreprocessingResult:
+        res, build_fallbacks = self.prepare_primary_and_lazy_fallbacks(board_bgr)
+        all_variants = list(res.variants) + build_fallbacks()
         return PreprocessingResult(
-            primary_image=primary,
-            variants=variants,
-            board_polarity=polarity,
-            deskew_angle_degrees=deskew_angle,
-            upscaled=upscaled,
-            metadata=meta,
+            primary_image=res.primary_image,
+            variants=all_variants,
+            board_polarity=res.board_polarity,
+            deskew_angle_degrees=res.deskew_angle_degrees,
+            upscaled=res.upscaled,
+            metadata=res.metadata,
         )

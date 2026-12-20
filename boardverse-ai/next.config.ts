@@ -37,6 +37,10 @@ const nextConfig: NextConfig = {
         source: "/api/v1/notes/:videoId/pdf/download",
         destination: `${BACKEND_INTERNAL_ORIGIN}/api/v1/notes/:videoId/pdf/download`,
       },
+      {
+        source: "/api/v1/:path*",
+        destination: `${BACKEND_INTERNAL_ORIGIN}/api/v1/:path*`,
+      },
     ];
   },
   turbopack: {

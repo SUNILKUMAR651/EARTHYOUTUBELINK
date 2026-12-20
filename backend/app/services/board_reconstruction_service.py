@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from uuid import uuid4
 
 import cv2
@@ -176,6 +176,11 @@ def lines_semantically_equal(line_a: str, line_b: str, min_ratio: float = 0.88) 
     if _is_mcq_option_same_slot(line_a, line_b):
         return True
 
+    # Upper bound on SequenceMatcher ratio is 2*min_len/(len_a+len_b); skip O(N*M) comparison if impossible
+    max_len = max(len(na), len(nb))
+    if min(len(na), len(nb)) < (max_len * (min_ratio / (2.0 - min_ratio))):
+        return False
+
     sig_a = _extract_math_signature(na)
     sig_b = _extract_math_signature(nb)
     if sig_a != sig_b:
@@ -191,14 +196,16 @@ def _is_covered_by_existing_lines(candidate: str, existing_lines: list[str]) -> 
     of an existing board line (e.g. '(d) 45' followed by '= (d) 45 = ro' or partial sentence).
     Never suppresses a distinct equation like '2x + 3 = 9' when '2x + 3 = 7' exists.
     """
-    if any(lines_semantically_equal(candidate, el) for el in existing_lines):
-        return True
-
     nc = _normalize_text_for_compare(candidate)
     if not nc:
         return True
 
+    if any(lines_semantically_equal(candidate, el) for el in existing_lines):
+        return True
+
     is_pure_math_eq = bool(_is_genuine_math_expression(nc) and len(nc) <= 50 and not _PROSE_WORDS_RE.search(nc))
+    c_words = [w for w in re.split(r"\W+", nc) if len(w) >= 2] if len(nc) >= 14 else []
+    c_word_count = len(c_words)
     for el in existing_lines:
         ne = _normalize_text_for_compare(el)
         if not ne:
@@ -206,15 +213,15 @@ def _is_covered_by_existing_lines(candidate: str, existing_lines: list[str]) -> 
         if len(nc) >= 12 and len(ne) > len(nc) and nc[: min(24, len(nc) - 3)] in ne:
             return True
         if len(nc) >= 14 and len(ne) >= 14:
-            c_words = [w for w in re.split(r"\W+", nc) if len(w) >= 2]
-            e_words = set(w for w in re.split(r"\W+", ne) if len(w) >= 2)
-            if len(c_words) >= 3 and not is_pure_math_eq:
-                overlap = sum(1 for w in c_words if w in e_words) / len(c_words)
+            if c_word_count >= 3 and not is_pure_math_eq:
+                e_words = {w for w in re.split(r"\W+", ne) if len(w) >= 2}
+                overlap = sum(1 for w in c_words if w in e_words) / c_word_count
                 if overlap >= 0.52:
                     return True
-                # Fuzzy substring/sequence similarity for noisy occluded echoes of existing sentences
-                if SequenceMatcher(None, nc, ne).ratio() >= 0.62:
-                    return True
+                # Fuzzy substring/sequence similarity (skip impossible lengths in O(1))
+                if min(len(nc), len(ne)) >= int(max(len(nc), len(ne)) * 0.44):
+                    if SequenceMatcher(None, nc, ne).ratio() >= 0.62:
+                        return True
         mcq_m = re.search(r"\([a-e]\)\s*(\d+)", ne)
         if mcq_m and mcq_m.group(0) in nc and len(nc) <= len(ne) + 14:
             return True
@@ -667,6 +674,7 @@ class BoardReconstructionService:
         base_bgr: np.ndarray | None,
         end_frame: FrameOCRResult,
         max_milestones: int = 14,
+        crop_cache: dict[str, np.ndarray | None] | None = None,
     ) -> list[FrameOCRResult]:
         """
         Detect distinct transient pre-erasure writing, diagram, or annotation bursts
@@ -678,19 +686,22 @@ class BoardReconstructionService:
 
         raw_imgs: list[tuple[FrameOCRResult, np.ndarray]] = []
         tw, th = 424, 239
-        for rf in sec_frames:
-            orig_p = self._resolve_local_frame_path(safe_vid, extraction_run_id, rf.frame_id)
-            if orig_p is None:
-                continue
-            im = cv2.imread(str(orig_p), cv2.IMREAD_COLOR)
-            if im is None or im.size == 0:
-                continue
-            br = rf.board_detection.board_region
-            x1 = max(0, br.x)
-            y1 = max(0, br.y)
-            x2 = min(im.shape[1], br.x + br.width)
-            y2 = min(im.shape[0], br.y + br.height)
-            crop = im[y1:y2, x1:x2] if x2 > x1 and y2 > y1 else im
+        stride = 1 if len(sec_frames) <= 48 else max(1, len(sec_frames) // 36)
+        sampled = list(sec_frames[::stride])
+        if end_frame not in sampled:
+            sampled.append(end_frame)
+        for rf in sampled:
+            crop = crop_cache.get(rf.frame_id) if crop_cache is not None else None
+            if crop is None:
+                orig_p = self._resolve_local_frame_path(safe_vid, extraction_run_id, rf.frame_id)
+                if orig_p is None:
+                    continue
+                br = rf.board_detection.board_region.model_dump() if rf.board_detection.board_region else None
+                crop = self.composite_service.load_cropped_board(orig_p, br)
+                if crop is None or crop.size == 0:
+                    continue
+                if crop_cache is not None and len(crop_cache) < 64:
+                    crop_cache[rf.frame_id] = crop
             if len(raw_imgs) == 0:
                 ch, cw = crop.shape[:2]
                 tw = min(424, max(160, cw))
@@ -832,6 +843,7 @@ class BoardReconstructionService:
         end_frame: FrameOCRResult,
         max_earlier_stages: int | None = None,
         video_empty_bg: np.ndarray | None = None,
+        crop_cache: dict[str, np.ndarray | None] | None = None,
     ) -> list[FrameOCRResult]:
         """
         Capture chronologically distinct intermediate handwritten solution stages
@@ -844,22 +856,22 @@ class BoardReconstructionService:
 
         raw_imgs: list[tuple[FrameOCRResult, np.ndarray]] = []
         tw, th = 424, 239
-        stride = 1 if len(sec_frames) <= 160 else 2
-        for rf in sec_frames[::stride]:
-            if rf.timestamp_seconds > end_frame.timestamp_seconds:
-                continue
-            orig_p = self._resolve_local_frame_path(safe_vid, extraction_run_id, rf.frame_id)
-            if orig_p is None:
-                continue
-            im = cv2.imread(str(orig_p), cv2.IMREAD_COLOR)
-            if im is None or im.size == 0:
-                continue
-            br = rf.board_detection.board_region
-            x1 = max(0, br.x)
-            y1 = max(0, br.y)
-            x2 = min(im.shape[1], br.x + br.width)
-            y2 = min(im.shape[0], br.y + br.height)
-            crop = im[y1:y2, x1:x2] if x2 > x1 and y2 > y1 else im
+        stride = 1 if len(sec_frames) <= 48 else max(1, len(sec_frames) // 36)
+        sampled = [rf for rf in sec_frames[::stride] if rf.timestamp_seconds <= end_frame.timestamp_seconds]
+        if end_frame not in sampled:
+            sampled.append(end_frame)
+        for rf in sampled:
+            crop = crop_cache.get(rf.frame_id) if crop_cache is not None else None
+            if crop is None:
+                orig_p = self._resolve_local_frame_path(safe_vid, extraction_run_id, rf.frame_id)
+                if orig_p is None:
+                    continue
+                br = rf.board_detection.board_region.model_dump() if rf.board_detection.board_region else None
+                crop = self.composite_service.load_cropped_board(orig_p, br)
+                if crop is None or crop.size == 0:
+                    continue
+                if crop_cache is not None and len(crop_cache) < 64:
+                    crop_cache[rf.frame_id] = crop
             if not raw_imgs:
                 ch, cw = crop.shape[:2]
                 tw = min(424, max(160, cw))
@@ -1099,20 +1111,25 @@ class BoardReconstructionService:
         if not ordered_results:
             return []
 
+        eff_cache: dict[str, tuple[list[str], str | None]] = {}
+        overlap_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], tuple[int, float]] = {}
+
+        def _parsed_lines(r: FrameOCRResult) -> tuple[list[str], str | None]:
+            eff_text, _ = self._effective_text_and_provenance(r)
+            cached = eff_cache.get(eff_text)
+            if cached is not None:
+                return cached
+            lines = [_clean_line_text(ln) for ln in eff_text.splitlines() if _clean_line_text(ln)]
+            qnum = _extract_question_number(eff_text)
+            val = (lines, qnum)
+            eff_cache[eff_text] = val
+            return val
+
         sections: list[list[FrameOCRResult]] = [[ordered_results[0]]]
-        anchor_q = _extract_question_number(
-            self._effective_text_and_provenance(ordered_results[0])[0]
-        )
-        anchor_lines = [
-            _clean_line_text(ln)
-            for ln in self._effective_text_and_provenance(ordered_results[0])[0].splitlines()
-            if _clean_line_text(ln)
-        ]
+        anchor_lines, anchor_q = _parsed_lines(ordered_results[0])
 
         for res in ordered_results[1:]:
-            eff_text, _ = self._effective_text_and_provenance(res)
-            curr_lines = [_clean_line_text(ln) for ln in eff_text.splitlines() if _clean_line_text(ln)]
-            curr_q = _extract_question_number(eff_text)
+            curr_lines, curr_q = _parsed_lines(res)
             fmeta = frame_meta_by_id.get(res.frame_id)
             is_erasure_event = bool(
                 fmeta
@@ -1123,12 +1140,18 @@ class BoardReconstructionService:
             overlap_count = 0
             overlap_ratio = 0.0
             if anchor_lines and curr_lines:
-                overlap_count = sum(
-                    1
-                    for ln in curr_lines
-                    if _is_covered_by_existing_lines(ln, anchor_lines)
-                )
-                overlap_ratio = overlap_count / max(1, min(len(anchor_lines), 6))
+                ov_key = (tuple(curr_lines), tuple(anchor_lines))
+                ov_hit = overlap_cache.get(ov_key)
+                if ov_hit is None:
+                    overlap_count = sum(
+                        1
+                        for ln in curr_lines
+                        if _is_covered_by_existing_lines(ln, anchor_lines)
+                    )
+                    overlap_ratio = overlap_count / max(1, min(len(anchor_lines), 6))
+                    overlap_cache[ov_key] = (overlap_count, overlap_ratio)
+                else:
+                    overlap_count, overlap_ratio = ov_hit
 
             q_changed = bool(anchor_q and curr_q and anchor_q != curr_q and int(curr_q) > int(anchor_q) and overlap_ratio < 0.55)
             low_overlap_erasure = bool(
@@ -1222,6 +1245,15 @@ class BoardReconstructionService:
         composite_donor_frames: set[str] = set()
         consolidated_donor_frames: set[str] = set()
 
+        clean_lines_cache: dict[str, list[str]] = {}
+
+        def _get_clean_lines(r: FrameOCRResult) -> list[str]:
+            cached = clean_lines_cache.get(r.frame_id)
+            if cached is None:
+                cached = self._clean_frame_lines(r)
+                clean_lines_cache[r.frame_id] = cached
+            return cached
+
         for sec_idx, sec_frames in enumerate(sections):
             clear_frames = [f for f in sec_frames if self._is_clear_frame(f)]
             has_clear_frame = len(clear_frames) > 0
@@ -1241,7 +1273,7 @@ class BoardReconstructionService:
             # 1. Pick highest-priority text anchor frame (manual correction -> cleanest unobscured frame -> cleanest overall)
             def _anchor_score(r: FrameOCRResult) -> tuple:
                 _, prov = self._effective_text_and_provenance(r)
-                clean_lns = self._clean_frame_lines(r)
+                clean_lns = _get_clean_lines(r)
                 usable_chars = sum(len(l) for l in clean_lns)
                 has_q = 1 if any(_QUESTION_START_RE.match(l) for l in clean_lns) else 0
                 occ_ratio = float(r.board_detection.occlusion_ratio or 0.0)
@@ -1259,7 +1291,7 @@ class BoardReconstructionService:
 
             anchor_frame = max(sec_frames, key=_anchor_score)
             _, anchor_prov = self._effective_text_and_provenance(anchor_frame)
-            anchor_lines = self._clean_frame_lines(anchor_frame)
+            anchor_lines = list(_get_clean_lines(anchor_frame))
 
             sec_dicts = [
                 {
@@ -1274,14 +1306,22 @@ class BoardReconstructionService:
                 for r in sec_frames
             ]
             sec_dict_by_id = {d["frame_id"]: d for d in sec_dicts}
+            sec_crop_cache: dict[str, np.ndarray | None] = {}
+            sec_composite_ctx: dict[str, Any] = {}
 
             def _crop_loader(d: dict) -> np.ndarray | None:
                 fid = str(d.get("frame_id") or "")
+                if fid in sec_crop_cache:
+                    return sec_crop_cache[fid]
                 orig = self._resolve_local_frame_path(safe_vid, extraction_run_id, fid)
                 if orig is None:
+                    sec_crop_cache[fid] = None
                     return None
                 br = (d.get("board_detection") or {}).get("board_region")
-                return self.composite_service.load_cropped_board(orig, br)
+                loaded = self.composite_service.load_cropped_board(orig, br)
+                if len(sec_crop_cache) < 64:
+                    sec_crop_cache[fid] = loaded
+                return loaded
 
             clean_comps: dict[str, object] = {}
 
@@ -1293,7 +1333,11 @@ class BoardReconstructionService:
                     clean_comps[frame_id] = None
                     return None
                 comp = self.composite_service.recover_clean_composite(
-                    sec_dicts, tgt_dict, _crop_loader, video_empty_bg=video_empty_bg
+                    sec_dicts,
+                    tgt_dict,
+                    _crop_loader,
+                    video_empty_bg=video_empty_bg,
+                    section_context=sec_composite_ctx,
                 )
                 clean_comps[frame_id] = comp
                 if comp is not None and comp.image_bgr.size > 0 and comp.image_bgr.shape[0] >= 24 and comp.image_bgr.shape[1] >= 24:
@@ -1309,16 +1353,74 @@ class BoardReconstructionService:
             best_comp = _materialize_clean(best_visual_frame.frame_id)
 
             if anchor_prov != ContentProvenanceEnum.MANUAL_CORRECTION:
+                def _compute_printed_need(lines_to_check: list[str]) -> tuple[set[str], bool, bool, str | None, dict[str, str]]:
+                    found_opts: set[str] = set()
+                    for l_x in lines_to_check:
+                        m_opt = _MCQ_LINE_RE.match(l_x)
+                        if m_opt:
+                            found_opts.add((m_opt.group(1) or m_opt.group(3)).lower())
+                    span_inc = bool(
+                        found_opts
+                        and (
+                            len(found_opts) < 4
+                            or any(
+                                chr(code) not in found_opts
+                                for code in range(ord("a"), ord(max(found_opts)) + 1)
+                            )
+                        )
+                    )
+                    frac_pairs = [m for l_x in lines_to_check for m in re.findall(r"\b(\d{1,3})/(\d{1,3})\b", l_x)]
+                    mis_frac = any(
+                        re.search(rf"\b{re.escape(n)}[7Il\|]{re.escape(d)}\b", l_x)
+                        for n, d in frac_pairs
+                        for l_x in lines_to_check
+                    ) or any(
+                        re.search(r"\b\d+[Il\|]\d+\b", l_x)
+                        or re.search(r"\b\d7\d(?=\s*(?:part|भाग|of\b|हिस्सा|/))", l_x, flags=re.IGNORECASE)
+                        for l_x in lines_to_check
+                    )
+
+                    unit_pat = re.compile(r"^[\(\[]?([a-eA-E])[\)\].]\s*(.+?)/([\u0900-\u097F]{2,})\s*$")
+                    found_u: list[tuple[str, str]] = []
+                    for l_x in lines_to_check:
+                        um = unit_pat.match(l_x.strip())
+                        if um:
+                            found_u.append((um.group(1).lower(), um.group(3)))
+                    if len(found_u) < 2:
+                        return found_opts, span_inc, mis_frac, None, {}
+                    u_counts = Counter(u for _, u in found_u)
+                    mj_u, mj_c = u_counts.most_common(1)[0]
+                    if mj_c < 2 or mj_c * 2 <= len(found_u):
+                        return found_opts, span_inc, mis_frac, None, {}
+                    mins: dict[str, str] = {}
+                    for l_u, u_v in found_u:
+                        if u_v != mj_u and SequenceMatcher(None, u_v, mj_u).ratio() >= 0.45:
+                            mins[l_u] = u_v
+                    return found_opts, span_inc, mis_frac, mj_u, mins
+
+                opt_letters_found, expected_span_incomplete, has_misread_frac_token, maj_unit, minority_units = _compute_printed_need(anchor_lines)
+                has_uncertain_hindi = any(detect_uncertain_hindi_tokens(ln) for ln in anchor_lines)
+                need_printed_pass = bool(
+                    len(anchor_lines) < 2
+                    or anchor_frame.ocr_confidence < 84.0
+                    or anchor_frame.review_required
+                    or anchor_frame.math_review_required
+                    or expected_span_incomplete
+                    or has_misread_frac_token
+                    or minority_units
+                    or (has_uncertain_hindi and anchor_frame.ocr_confidence < 90.0)
+                )
+
+                high_conf_ref = anchor_frame.model_copy(
+                    update={"ocr_confidence": 92.0, "math_review_required": False, "review_required": False}
+                )
                 clean_init_bgr = (
                     init_comp.image_bgr
                     if init_comp is not None and init_comp.image_bgr.size > 0
                     else (best_comp.image_bgr if best_comp is not None else None)
                 )
-                if clean_init_bgr is not None:
+                if clean_init_bgr is not None and need_printed_pass:
                     raw_printed = self.composite_service.extract_printed_board_lines(clean_init_bgr)
-                    high_conf_ref = anchor_frame.model_copy(
-                        update={"ocr_confidence": 92.0, "math_review_required": False, "review_required": False}
-                    )
                     valid_printed = [
                         _clean_line_text(ln)
                         for ln in raw_printed
@@ -1333,11 +1435,22 @@ class BoardReconstructionService:
                             if _clean_line_text(ln)
                             and not _is_unreliable_garbled_ocr_line(_clean_line_text(ln), high_conf_ref)
                         ]
+                        opt_letters_found, expected_span_incomplete, has_misread_frac_token, maj_unit, minority_units = _compute_printed_need(anchor_lines)
+                    checked_best_printed = False
                     if (
                         best_comp is not None
                         and best_comp.image_bgr.size > 0
                         and best_visual_frame.frame_id != sec_frames[0].frame_id
+                        and (
+                            bool(valid_printed)
+                            or len(anchor_lines) < 2
+                            or anchor_frame.ocr_confidence < 82.0
+                            or expected_span_incomplete
+                            or has_misread_frac_token
+                            or bool(minority_units)
+                        )
                     ):
+                        checked_best_printed = True
                         raw_best = self.composite_service.extract_printed_board_lines(best_comp.image_bgr)
                         valid_best = [
                             _clean_line_text(ln)
@@ -1353,52 +1466,7 @@ class BoardReconstructionService:
                                 if _clean_line_text(ln)
                                 and not _is_unreliable_garbled_ocr_line(_clean_line_text(ln), high_conf_ref)
                             ]
-
-                    # Generalized recovery for incomplete MCQ option sequences or X7Y fraction misreads
-                    opt_letters_found: set[str] = set()
-                    for ln in anchor_lines:
-                        mm = _MCQ_LINE_RE.match(ln)
-                        if mm:
-                            opt_letters_found.add((mm.group(1) or mm.group(3)).lower())
-
-                    expected_span_incomplete = bool(
-                        opt_letters_found
-                        and (
-                            len(opt_letters_found) < 4
-                            or any(
-                                chr(code) not in opt_letters_found
-                                for code in range(ord("a"), ord(max(opt_letters_found)) + 1)
-                            )
-                        )
-                    )
-                    # Check if a stem line has an apparent X7Y slash-to-7 digit misread matching another line's X/Y fraction
-                    frac_in_block = [m for ln in anchor_lines for m in re.findall(r"\b(\d{1,3})/(\d{1,3})\b", ln)]
-                    has_misread_frac_token = any(
-                        re.search(rf"\b{re.escape(n)}[7Il\|]{re.escape(d)}\b", ln)
-                        for n, d in frac_in_block
-                        for ln in anchor_lines
-                    ) or any(re.search(r"\b\d+[7Il\|]\d+\b", ln) for ln in anchor_lines)
-
-                    def _mcq_bilingual_minority() -> tuple[str | None, dict[str, str]]:
-                        unit_pat = re.compile(r"^[\(\[]?([a-eA-E])[\)\].]\s*(.+?)/([\u0900-\u097F]{2,})\s*$")
-                        found_units: list[tuple[str, str]] = []
-                        for ln_x in anchor_lines:
-                            um = unit_pat.match(ln_x.strip())
-                            if um:
-                                found_units.append((um.group(1).lower(), um.group(3)))
-                        if len(found_units) < 2:
-                            return None, {}
-                        counts = Counter(u for _, u in found_units)
-                        maj_u, maj_cnt = counts.most_common(1)[0]
-                        if maj_cnt < 2 or maj_cnt * 2 <= len(found_units):
-                            return None, {}
-                        minorities: dict[str, str] = {}
-                        for ltr_u, u_val in found_units:
-                            if u_val != maj_u and SequenceMatcher(None, u_val, maj_u).ratio() >= 0.45:
-                                minorities[ltr_u] = u_val
-                        return maj_u, minorities
-
-                    maj_unit, minority_units = _mcq_bilingual_minority()
+                            opt_letters_found, expected_span_incomplete, has_misread_frac_token, maj_unit, minority_units = _compute_printed_need(anchor_lines)
 
                     if (expected_span_incomplete or has_misread_frac_token or minority_units) and len(sec_frames) > 1:
                         n_sec = len(sec_frames)
@@ -1412,7 +1480,11 @@ class BoardReconstructionService:
                         if best_visual_frame.frame_id != sec_frames[0].frame_id and best_visual_frame not in cand_neighbors:
                             cand_neighbors.append(best_visual_frame)
 
-                        for nf in cand_neighbors[:6]:
+                        max_nb = 4 if opt_letters_found else 2
+                        empty_nb_streak = 0
+                        for nf in cand_neighbors[:max_nb]:
+                            if checked_best_printed and nf.frame_id == best_visual_frame.frame_id:
+                                continue
                             still_missing = bool(
                                 opt_letters_found
                                 and (
@@ -1436,7 +1508,11 @@ class BoardReconstructionService:
                                 and not _is_unreliable_garbled_ocr_line(_clean_line_text(ln), high_conf_ref)
                             ]
                             if not nb_valid:
+                                empty_nb_streak += 1
+                                if empty_nb_streak >= 2:
+                                    break
                                 continue
+                            empty_nb_streak = 0
 
                             # Recover missing MCQ option letters & clean minority Hindi unit variances from clean neighbor frame
                             recovered_any = False
@@ -1472,11 +1548,12 @@ class BoardReconstructionService:
                                                     recovered_any = True
                                                 break
                             if recovered_any:
-                                _, minority_units = _mcq_bilingual_minority()
+                                _, _, _, maj_unit, minority_units = _compute_printed_need(anchor_lines)
 
                             # Recover clean X/Y fraction token in stem using neighbor evidence (or verified block fraction)
                             if has_misread_frac_token:
                                 nb_fracs = [m for ln in nb_valid for m in re.findall(r"\b(\d{1,3})/(\d{1,3})\b", ln)]
+                                frac_in_block = [m for ln in anchor_lines for m in re.findall(r"\b(\d{1,3})/(\d{1,3})\b", ln)]
                                 evidence_fracs = nb_fracs + frac_in_block
                                 for ln_i, aln in enumerate(anchor_lines):
                                     for num, den in evidence_fracs:
@@ -1622,6 +1699,12 @@ class BoardReconstructionService:
             #    manual corrections, occlusion recoveries, and failed-frame unresolved states.
             last_visual_sig = self._compute_board_crop_signature(preferred_visual, safe_vid, extraction_run_id)
             section_sigs: dict[str, np.ndarray | None] = {}
+            sec_tok_union: set[str] = {
+                t
+                for el in sec_emitted_lines
+                for t in re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", el.lower())
+            }
+            seen_eff_lines_in_sec: set[tuple] = set()
 
             for f in sec_frames:
                 processed_counter += 1
@@ -1635,7 +1718,7 @@ class BoardReconstructionService:
                     )
 
                 _, prov = self._effective_text_and_provenance(f)
-                cand_lines = self._clean_frame_lines(f)
+                cand_lines = _get_clean_lines(f)
                 f_occ_ratio = float(f.board_detection.occlusion_ratio or 0.0)
                 is_occluded = f.board_detection.teacher_obscured_flag and f_occ_ratio >= 0.05
                 is_verified_recovery = (
@@ -1644,20 +1727,25 @@ class BoardReconstructionService:
                     and f.ocr_confidence >= 80.0
                 )
 
+                cand_sec_key = (tuple(cand_lines), is_occluded, bool(f.recovered_from_frame_id), bool(f.math_review_required), round(float(f.ocr_confidence), 0) >= 88.0)
+                skip_dup_cand = (
+                    prov != ContentProvenanceEnum.MANUAL_CORRECTION
+                    and bool(cand_lines)
+                    and cand_sec_key in seen_eff_lines_in_sec
+                )
+                if not skip_dup_cand and prov != ContentProvenanceEnum.MANUAL_CORRECTION and cand_lines:
+                    seen_eff_lines_in_sec.add(cand_sec_key)
+                has_sec_bullets = len(sec_emitted_lines) >= 6 and any(el.startswith("• ") for el in sec_emitted_lines)
+
                 new_lines: list[str] = []
-                for ln in cand_lines:
+                for ln in ([] if skip_dup_cand else cand_lines):
                     if not _is_meaningful_addition(ln, f):
                         continue
                     if _is_covered_by_existing_lines(ln, sec_emitted_lines + new_lines):
                         continue
-                    if len(sec_emitted_lines) >= 6 and any(el.startswith("• ") for el in sec_emitted_lines):
+                    if has_sec_bullets:
                         cand_toks = re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", ln.lower())
                         if cand_toks:
-                            sec_tok_union = {
-                                t
-                                for el in (sec_emitted_lines + new_lines)
-                                for t in re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", el.lower())
-                            }
                             thresh_cov = 0.25 if (not ln.lstrip().startswith("• ") and not _is_genuine_math_expression(ln)) else 0.50
                             if (sum(1 for t in cand_toks if t in sec_tok_union) / float(len(cand_toks))) >= thresh_cov:
                                 continue
@@ -1759,6 +1847,8 @@ class BoardReconstructionService:
                         if img_url:
                             emitted_visual_frames.add(vis_src_blk.frame_id)
                     sec_emitted_lines.extend(new_lines)
+                    for el_n in new_lines:
+                        sec_tok_union.update(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", el_n.lower()))
                 else:
                     deduplicated_count += 1
 
@@ -1836,6 +1926,7 @@ class BoardReconstructionService:
                     end_bgr=end_vis_bgr,
                     end_frame=best_visual_frame,
                     video_empty_bg=video_empty_bg,
+                    crop_cache=sec_crop_cache,
                 )
             else:
                 pre_erasure_bursts = self._detect_pre_erasure_milestones(
@@ -1844,6 +1935,7 @@ class BoardReconstructionService:
                     extraction_run_id=extraction_run_id,
                     base_bgr=base_vis_bgr,
                     end_frame=best_visual_frame,
+                    crop_cache=sec_crop_cache,
                 )
 
             milestone_frames: list[FrameOCRResult] = []

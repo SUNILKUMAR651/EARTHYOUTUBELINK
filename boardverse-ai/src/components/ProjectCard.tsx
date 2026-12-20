@@ -61,6 +61,7 @@ import {
   saveBackendProject,
   startFrameExtraction,
   startOcrProcessing,
+  startYouTubeDownloadAndProcess,
   startYouTubeIngestion,
   uploadVideoToBackend,
 } from "@/lib/api";
@@ -211,6 +212,7 @@ export function ProjectCard({
     | "notes"
     | "youtube"
     | "yt-ingest"
+    | "yt-download"
     | "yt-status"
     | "extract"
     | "extract-status"
@@ -473,6 +475,8 @@ export function ProjectCard({
           {
             preserveIntermediateSteps: project.preserveIntermediateSteps,
             autoExtractFrames: true,
+            autoRunOcr: true,
+            autoGeneratePdf: true,
           }
         );
       }
@@ -667,15 +671,15 @@ export function ProjectCard({
     }
   };
 
-  const handleCheckYouTubeStatus = async () => {
-    setActionError(null);
-    setLoadingAction("yt-status");
-    try {
-      await saveBackendProject(project).catch(() => {});
-      const ytStatus = await getYouTubeProjectStatus(project.id);
+  const syncYouTubeStatusPayload = useCallback(
+    (ytStatus: YouTubeProjectStatusResponse) => {
       setYtStatusDetails(ytStatus);
-      onUpdateProject(project.id, {
+      const vidMeta = ytStatus.video_metadata;
+      const ytPatch: Partial<ProjectDraft> = {
         youtubeIngestionStatus: ytStatus.youtube_ingestion_status,
+        ...(ytStatus.backend_video_id
+          ? { backendVideoId: ytStatus.backend_video_id }
+          : {}),
         ...(ytStatus.phase3_status
           ? {
               status: mapDraftStatus(ytStatus.phase3_status),
@@ -683,39 +687,85 @@ export function ProjectCard({
               backendProgressPercent:
                 ytStatus.phase3_progress_percent ?? project.backendProgressPercent,
               backendMessage:
-                ytStatus.phase3_message ?? project.backendMessage,
+                ytStatus.youtube_download_message ??
+                ytStatus.phase3_message ??
+                project.backendMessage,
+            }
+          : ytStatus.youtube_download_message
+          ? {
+              backendPhase: ytStatus.pipeline_stage_label,
+              backendMessage: ytStatus.youtube_download_message,
+              backendProgressPercent: Math.round(
+                ytStatus.youtube_download_progress_percent ?? 0
+              ),
             }
           : {}),
-        ...(ytStatus.video_metadata
-          ? { backendMetadata: ytStatus.video_metadata }
-          : {}),
+        ...(vidMeta ? { backendMetadata: vidMeta } : {}),
         ...(ytStatus.frame_extraction_status
           ? {
               frameExtractionStatus: ytStatus.frame_extraction_status.status,
               frameExtractionRunId:
                 ytStatus.frame_extraction_status.extraction_run_id ?? null,
               frameCount:
-                ytStatus.frame_extraction_status.summary?.selected_frame_count ??
-                (ytStatus.frame_extraction_status.status === "extraction_completed"
+                ytStatus.frame_extraction_status.summary
+                  ?.selected_frame_count ??
+                (ytStatus.frame_extraction_status.status ===
+                "extraction_completed"
                   ? ytStatus.frame_extraction_status.selected_frame_count
                   : project.frameCount ?? null),
             }
           : {}),
-      });
+        ...(ytStatus.ocr_status
+          ? {
+              ocrStatus: ytStatus.ocr_status.status,
+              ocrRunId: ytStatus.ocr_status.ocr_run_id ?? null,
+              ocrProcessedCount: ytStatus.ocr_status.processed_frames,
+              ocrSuccessCount: ytStatus.ocr_status.successful_frames,
+              ocrFailedCount: ytStatus.ocr_status.failed_frames,
+              ocrReviewCount: ytStatus.ocr_status.review_required_frames,
+            }
+          : {}),
+        ...(ytStatus.pdf_status
+          ? {
+              notesStatus: ytStatus.pdf_status.status,
+              backendNotesPdfReady:
+                ytStatus.pdf_ready ?? ytStatus.pdf_status.pdf_ready,
+              latestPdfJobId:
+                ytStatus.pdf_status.latest_pdf?.pdf_job_id ?? null,
+              latestPdfMode:
+                ytStatus.pdf_status.latest_pdf?.output_mode ??
+                ytStatus.pdf_status.output_mode,
+              pdfOutdated: ytStatus.pdf_status.is_outdated,
+            }
+          : {}),
+      };
+      onUpdateProject(project.id, ytPatch);
       if (ytStatus.frame_extraction_status) {
         setExtractionJob(ytStatus.frame_extraction_status);
       }
       if (ytStatus.ocr_status) {
         setOcrJob(ytStatus.ocr_status);
-        onUpdateProject(project.id, {
-          ocrStatus: ytStatus.ocr_status.status,
-          ocrRunId: ytStatus.ocr_status.ocr_run_id ?? null,
-          ocrProcessedCount: ytStatus.ocr_status.processed_frames,
-          ocrSuccessCount: ytStatus.ocr_status.successful_frames,
-          ocrFailedCount: ytStatus.ocr_status.failed_frames,
-          ocrReviewCount: ytStatus.ocr_status.review_required_frames,
-        });
       }
+      if (ytStatus.pdf_status) {
+        setPdfJob(ytStatus.pdf_status);
+      }
+    },
+    [
+      onUpdateProject,
+      project.backendMessage,
+      project.backendProgressPercent,
+      project.frameCount,
+      project.id,
+    ]
+  );
+
+  const handleCheckYouTubeStatus = async () => {
+    setActionError(null);
+    setLoadingAction("yt-status");
+    try {
+      await saveBackendProject(project).catch(() => {});
+      const ytStatus = await getYouTubeProjectStatus(project.id);
+      syncYouTubeStatusPayload(ytStatus);
       setExpanded(true);
     } catch (error) {
       setActionError(
@@ -727,6 +777,80 @@ export function ProjectCard({
       setLoadingAction(null);
     }
   };
+
+  const handleStartYouTubeDownload = async () => {
+    setActionError(null);
+    setLoadingAction("yt-download");
+    try {
+      await saveBackendProject(project).catch(() => {});
+      const dlStatus = await startYouTubeDownloadAndProcess(project.id, {
+        auto_extract_frames: true,
+        auto_run_ocr: true,
+        auto_generate_pdf: true,
+        quality: project.quality,
+      });
+      syncYouTubeStatusPayload(dlStatus);
+      setExpanded(true);
+    } catch (error) {
+      setActionError(
+        error instanceof ApiError
+          ? `YouTube download failed (HTTP ${error.statusCode}): ${error.message}`
+          : "Unable to start YouTube lecture download."
+      );
+    } finally {
+      setLoadingAction(null);
+    }
+  };
+
+  useEffect(() => {
+    if (
+      project.sourceType !== "youtube" ||
+      project.backendVideoId ||
+      project.youtubeIngestionStatus !== "downloading_youtube"
+    ) {
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const ytStatus = await getYouTubeProjectStatus(project.id);
+        if (cancelled) return;
+        syncYouTubeStatusPayload(ytStatus);
+        if (
+          ytStatus.youtube_download_status === "failed" ||
+          ytStatus.youtube_download_status === "interrupted"
+        ) {
+          setActionError(
+            ytStatus.youtube_download_error ||
+              ytStatus.youtube_download_message ||
+              "YouTube video download failed."
+          );
+          return;
+        }
+        if (ytStatus.backend_video_id) {
+          setExpanded(true);
+          onExtractionUpdated?.();
+        }
+      } catch {
+        // Retry on next tick
+      }
+    };
+    void poll();
+    const timer = setInterval(() => {
+      void poll();
+    }, 1200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [
+    onExtractionUpdated,
+    project.backendVideoId,
+    project.id,
+    project.sourceType,
+    project.youtubeIngestionStatus,
+    syncYouTubeStatusPayload,
+  ]);
 
   const handleStartYouTubeIngestion = async () => {
     setActionError(null);
@@ -2167,6 +2291,36 @@ export function ProjectCard({
 
           {project.sourceType === "youtube" &&
             !isUploaded &&
+            (youtubeCapabilities?.ytdlp_ingestion_supported ?? true) && (
+              <button
+                type="button"
+                onClick={() => void handleStartYouTubeDownload()}
+                disabled={
+                  loadingAction !== null ||
+                  project.youtubeIngestionStatus === "downloading_youtube"
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/45 bg-gradient-to-r from-emerald-600/25 to-cyan-600/25 px-3 py-1.5 text-xs font-semibold text-emerald-100 hover:from-emerald-600/35 hover:to-cyan-600/35 disabled:opacity-50 transition-colors"
+              >
+                {loadingAction === "yt-download" ||
+                project.youtubeIngestionStatus === "downloading_youtube" ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {ytStatusDetails?.youtube_download_status === "downloading"
+                    ? `Downloading (${Math.round(
+                        ytStatusDetails.youtube_download_progress_percent ?? 0
+                      )}%)...`
+                    : ytStatusDetails?.youtube_download_status === "preparing"
+                    ? "Preparing Video..."
+                    : "Download Video & Generate PDF"}
+                </span>
+              </button>
+            )}
+
+          {project.sourceType === "youtube" &&
+            !isUploaded &&
             (youtubeCapabilities?.direct_stream_ingestion_supported ||
               youtubeCapabilities?.authorized_library_configured) && (
               <button
@@ -2320,13 +2474,48 @@ export function ProjectCard({
 
       {project.sourceType === "youtube" && !isUploaded && (
         <div className="mt-3 space-y-2 rounded-xl border border-blue-500/25 bg-blue-500/10 px-3.5 py-2.5 text-xs text-blue-100">
+          {ytStatusDetails?.youtube_download_status &&
+            ["queued", "downloading", "preparing"].includes(
+              ytStatusDetails.youtube_download_status
+            ) && (
+              <div className="space-y-1 pb-1">
+                <div className="flex items-center justify-between text-xs text-cyan-200">
+                  <span>
+                    {ytStatusDetails.youtube_download_message ??
+                      "Downloading YouTube lecture..."}
+                  </span>
+                  <span className="font-mono">
+                    {Math.round(
+                      ytStatusDetails.youtube_download_progress_percent ?? 0
+                    )}
+                    %
+                  </span>
+                </div>
+                <div className="h-2 w-full overflow-hidden rounded-full bg-slate-900">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-violet-500 transition-all duration-300"
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        Math.max(
+                          3,
+                          ytStatusDetails.youtube_download_progress_percent ?? 5
+                        )
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
           <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-start gap-2">
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-400" />
               <span>
-                {ytStatusDetails?.limitation_reason ??
-                  youtubeCapabilities?.limitation_reason ??
-                  "Direct YouTube stream download is unavailable under YouTube API and platform policies. Click Associate Authorized Video or provide an authorized direct media URL while keeping this project's YouTube metadata."}
+                {youtubeCapabilities?.ytdlp_ingestion_supported
+                  ? "Public YouTube lecture auto-download is enabled. Click Download Video & Generate PDF to fetch this lecture and convert all whiteboard frames into OCR notes PDF, or attach a local video / direct URL."
+                  : ytStatusDetails?.limitation_reason ??
+                    youtubeCapabilities?.limitation_reason ??
+                    "Direct YouTube stream download is unavailable under YouTube API and platform policies. Click Associate Authorized Video or provide an authorized direct media URL while keeping this project's YouTube metadata."}
               </span>
             </div>
             <label className="inline-flex shrink-0 items-center gap-1.5 text-[11px] text-cyan-100 cursor-pointer">

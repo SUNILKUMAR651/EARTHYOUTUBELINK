@@ -14,7 +14,7 @@ ALLOWED_MIME_TYPES: set[str] = {
     "application/octet-stream",
 }
 
-CHUNK_SIZE_BYTES = 1024 * 1024  # 1 MB streaming chunks
+CHUNK_SIZE_BYTES = 4 * 1024 * 1024  # 4 MB streaming chunks for faster local/LAN uploads
 
 
 def sanitize_original_filename(filename: str | None) -> str:
@@ -123,7 +123,7 @@ async def save_upload_file_chunked(
     first_chunk_checked = False
 
     try:
-        with target_path.open("wb") as buffer:
+        with target_path.open("wb", buffering=CHUNK_SIZE_BYTES) as buffer:
             while True:
                 chunk = await upload_file.read(CHUNK_SIZE_BYTES)
                 if not chunk:

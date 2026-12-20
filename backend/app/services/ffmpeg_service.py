@@ -239,13 +239,15 @@ class FFmpegService:
         }
 
         if is_mp4_container and is_h264 and is_standard_pix_fmt:
-            # Verify full stream integrity without unnecessary re-encoding
+            # Verify header & initial packets quickly without scanning multi-hundred-MB files end-to-end
             verify_cmd = [
                 ffmpeg_bin,
                 "-v",
                 "error",
                 "-i",
                 str(source_path),
+                "-t",
+                "5",
                 "-map",
                 "0:v:0",
                 "-c",
@@ -258,7 +260,7 @@ class FFmpegService:
                 verify_cmd,
                 capture_output=True,
                 text=True,
-                timeout=120,
+                timeout=30,
                 check=False,
             )
             if verify_result.returncode != 0:
@@ -293,19 +295,18 @@ class FFmpegService:
                     "-c:v",
                     "libx264",
                     "-crf",
-                    "18",
+                    "21",
                     "-preset",
-                    "veryfast",
+                    "superfast",
+                    "-threads",
+                    "0",
                     "-pix_fmt",
                     "yuv420p",
                 ]
             )
 
-        if metadata.audio_codec:
-            cmd.extend(["-map", "0:a:0?", "-c:a", "aac", "-b:a", "128k"])
-        else:
-            cmd.append("-an")
-
+        # Prepared copy is exclusively for visual frame extraction; keep original audio untouched in uploads/
+        cmd.append("-an")
         cmd.extend(["-movflags", "+faststart", str(prepared_output)])
 
         prep_result = subprocess.run(

@@ -4,6 +4,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -120,6 +121,9 @@ class OCRService:
         self.binary_path = self._resolve_tesseract_binary(settings.tesseract_path)
         if self.binary_path:
             pytesseract.pytesseract.tesseract_cmd = self.binary_path
+        self.tessdata_dir = settings.resolved_tessdata_dir
+        if self.tessdata_dir is not None:
+            os.environ["TESSDATA_PREFIX"] = str(self.tessdata_dir)
         # Prevent OpenMP thread contention across CPU cores & keep FastAPI responsive during batches
         os.environ.setdefault("OMP_THREAD_LIMIT", "1")
         try:
@@ -154,25 +158,35 @@ class OCRService:
                 languages=[],
                 binary_path=None,
             )
+        tess_key = f"{self.binary_path}|{self.tessdata_dir or ''}"
         now_m = time.monotonic()
-        cached = self._cached_status.get(self.binary_path)
+        cached = self._cached_status.get(tess_key)
         if cached is not None and (now_m - cached[0]) < 20.0:
             return cached[1]
         try:
+            env = os.environ.copy()
+            if self.tessdata_dir is not None:
+                env["TESSDATA_PREFIX"] = str(self.tessdata_dir)
             ver_proc = subprocess.run(
                 [self.binary_path, "--version"],
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                env=env,
             )
             ver_line = (ver_proc.stdout or ver_proc.stderr or "").splitlines()[0].strip()
+            langs_cmd = [self.binary_path]
+            if self.tessdata_dir is not None:
+                langs_cmd.extend(["--tessdata-dir", str(self.tessdata_dir)])
+            langs_cmd.append("--list-langs")
             langs_proc = subprocess.run(
-                [self.binary_path, "--list-langs"],
+                langs_cmd,
                 capture_output=True,
                 text=True,
                 timeout=5,
                 check=False,
+                env=env,
             )
             langs = [
                 ln.strip()
@@ -186,7 +200,7 @@ class OCRService:
                 languages=langs,
                 binary_path=self.binary_path,
             )
-            self._cached_status[self.binary_path] = (now_m, res_status)
+            self._cached_status[tess_key] = (now_m, res_status)
             return res_status
         except Exception as exc:
             logger.warning("Tesseract health probe failed: %s", exc)
@@ -427,6 +441,7 @@ class OCRService:
         is_low_quality_frame: bool = False,
         occlusion_ratio: float = 0.0,
         original_cropped_bgr: np.ndarray | None = None,
+        fallback_variants_fn: Callable[[], list[PreprocessedVariant]] | None = None,
     ) -> OCRExtractionOutcome:
         started = time.monotonic()
         status_info = self.check_availability()
@@ -449,8 +464,12 @@ class OCRService:
         best_score = -1.0
         best_result: tuple[str, list[OCRTextBoxSchema], float, PreprocessedVariant] | None = None
 
-        # Evaluate primary cleaned variant first; evaluate secondary candidates if below retry threshold
-        for idx, variant in enumerate(variants):
+        # Evaluate primary cleaned variant first; evaluate secondary candidates only if below retry threshold
+        candidate_variants = list(variants)
+        idx = 0
+        fallbacks_loaded = False
+        while idx < len(candidate_variants):
+            variant = candidate_variants[idx]
             raw_text, boxes, avg_conf = self._run_tesseract_pass(
                 variant.image, effective_langs, psm=6
             )
@@ -472,6 +491,10 @@ class OCRService:
 
             if idx == 0 and raw_text and avg_conf >= max(threshold + 3.0, retry_threshold) and valid_tokens >= 3:
                 break
+            if idx == 0 and not fallbacks_loaded and fallback_variants_fn is not None:
+                candidate_variants.extend(fallback_variants_fn())
+                fallbacks_loaded = True
+            idx += 1
 
         assert best_result is not None
         final_text, final_boxes, final_conf, chosen_variant = best_result

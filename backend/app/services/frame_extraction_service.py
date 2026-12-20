@@ -209,7 +209,15 @@ class FrameExtractionService:
 
             self.storage_service.check_disk_space()
             source_path = self.resolve_source_video(video_id, metadata)
-            live_probe = self.ffmpeg_service.extract_and_validate_metadata(source_path)
+            if metadata.prepared_available or metadata.duration_seconds <= 0 or metadata.frame_rate <= 0:
+                live_probe = self.ffmpeg_service.extract_and_validate_metadata(source_path)
+                duration_val = float(live_probe.duration_seconds)
+                fps_val = float(live_probe.frame_rate)
+                res_val = live_probe.resolution
+            else:
+                duration_val = float(metadata.duration_seconds)
+                fps_val = float(metadata.frame_rate)
+                res_val = metadata.resolution
 
             cap = cv2.VideoCapture(str(source_path))
             if not cap.isOpened():
@@ -219,12 +227,12 @@ class FrameExtractionService:
 
             self.storage_service.run_dir(video_id, run_id, create=True)
 
-            duration_sec = max(float(live_probe.duration_seconds), 0.1)
+            duration_sec = max(duration_val, 0.1)
             cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
             source_fps = (
                 cap_fps
                 if 0.5 <= cap_fps <= 240.0
-                else (live_probe.frame_rate if live_probe.frame_rate > 0.1 else 25.0)
+                else (fps_val if fps_val > 0.1 else 25.0)
             )
 
             publish_status(
@@ -581,7 +589,9 @@ class FrameExtractionService:
                             dup_score=commit_dup.similarity_score,
                         )
 
-                elif (pts_sec - last_saved_ts) >= strategy.periodic_checkpoint_seconds:
+                elif (pts_sec - last_saved_ts) >= (
+                    strategy.periodic_checkpoint_seconds * (2.0 if duration_sec > 900.0 else 1.0)
+                ):
                     pending_best_candidate = None
                     pending_since_ts = None
                     persist_selected_frame(
@@ -693,9 +703,9 @@ class FrameExtractionService:
                 video_id=video_id,
                 project_id=project_id,
                 extraction_run_id=run_id,
-                original_duration_seconds=round(live_probe.duration_seconds, 3),
-                original_resolution=live_probe.resolution,
-                original_frame_rate=round(live_probe.frame_rate, 3),
+                original_duration_seconds=round(duration_val, 3),
+                original_resolution=res_val,
+                original_frame_rate=round(fps_val, 3),
                 extraction_mode=mode,
                 configured_sample_fps=strategy.base_sample_fps,
                 output_format=request.output_format,

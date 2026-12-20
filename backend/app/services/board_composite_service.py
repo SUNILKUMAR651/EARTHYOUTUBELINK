@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 import cv2
 import numpy as np
@@ -441,9 +441,17 @@ class BoardCompositeService:
         if not valid:
             return None
         h, w = valid[0].shape[:2]
+        sample_pool = valid
+        if len(sample_pool) > 24:
+            idxs = np.linspace(0, len(sample_pool) - 1, 24, dtype=int)
+            sample_pool = [sample_pool[int(i)] for i in idxs]
+
+        # Estimate low-frequency empty canvas at <=320px width (~16x faster, then upscale smoothly)
+        sw = min(w, 320)
+        sh = max(24, int(round(h * (sw / float(max(1, w))))))
         resized = [
-            cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA) if im.shape[:2] != (h, w) else im
-            for im in valid[:32]
+            cv2.resize(im, (sw, sh), interpolation=cv2.INTER_AREA) if im.shape[:2] != (sh, sw) else im
+            for im in sample_pool
         ]
         sample_med = float(np.median(resized[0]))
         is_dark = sample_med < 120.0
@@ -451,7 +459,8 @@ class BoardCompositeService:
         stack_b = np.stack([c[:, :, 0] for c in resized], axis=0)
         stack_g = np.stack([c[:, :, 1] for c in resized], axis=0)
         stack_r = np.stack([c[:, :, 2] for c in resized], axis=0)
-        rng_k = np.ones((7, 7), np.uint8)
+        rk = max(3, int(round(7 * (sw / float(max(1, w))))) | 1)
+        rng_k = np.ones((rk, rk), np.uint8)
         clean_masks = []
         for c in resized:
             gray = cv2.cvtColor(c, cv2.COLOR_BGR2GRAY)
@@ -479,11 +488,16 @@ class BoardCompositeService:
         # Inpaint any pixel that was never unobscured/smooth across all samples (prevents dark/white smears)
         if not np.all(has_clean):
             miss_mask = (~has_clean).astype(np.uint8) * 255
-            if int(np.count_nonzero(has_clean)) >= max(20, int(h * w * 0.05)):
-                out_bg = cv2.inpaint(out_bg, miss_mask, 12, cv2.INPAINT_TELEA)
+            if int(np.count_nonzero(has_clean)) >= max(20, int(sh * sw * 0.05)):
+                inp_rad = max(4, int(round(12 * (sw / float(max(1, w))))))
+                out_bg = cv2.inpaint(out_bg, miss_mask, inp_rad, cv2.INPAINT_TELEA)
 
-        k_med = 19 if min(h, w) >= 40 else 5
-        return cv2.medianBlur(out_bg, k_med)
+        k_med_raw = max(5, int(round(19 * (sw / float(max(1, w))))))
+        k_med = (k_med_raw | 1) if min(sh, sw) >= 40 else 5
+        out_bg = cv2.medianBlur(out_bg, k_med)
+        if (sh, sw) != (h, w):
+            out_bg = cv2.resize(out_bg, (w, h), interpolation=cv2.INTER_LINEAR)
+        return out_bg
 
     @staticmethod
     def _flood_fill_holes(binary_mask: np.ndarray) -> np.ndarray:
@@ -624,6 +638,7 @@ class BoardCompositeService:
         target_item: dict,
         board_crop_loader: Callable[[dict], Optional[np.ndarray]],
         video_empty_bg: Optional[np.ndarray] = None,
+        section_context: Optional[dict[str, Any]] = None,
     ) -> Optional[CompositeRecoveryResult]:
         """
         Recover clean board pixels behind detected foreground occlusions using verified
@@ -638,86 +653,11 @@ class BoardCompositeService:
         ordered = sorted(section_items, key=lambda x: int(x.get("sequence_number", 0)))
         if not ordered:
             ordered = [target_item]
-        step = max(1, len(ordered) // 36)
-        sample_items = list(ordered[::step])
         target_seq_val = int(target_item.get("sequence_number", 0))
         target_pos = next(
             (idx for idx, it in enumerate(ordered) if it.get("frame_id") == target_item.get("frame_id") or int(it.get("sequence_number", 0)) == target_seq_val),
             len(ordered) - 1,
         )
-        local_lo = max(0, target_pos - 14)
-        local_hi = min(len(ordered), target_pos + 15)
-        extra_tails = [ordered[0], ordered[-1]]
-        extra_tails.extend(ordered[local_lo:local_hi:2])
-        if target_pos >= 3:
-            extra_tails.append(ordered[target_pos - 3])
-        if len(ordered) >= 4:
-            extra_tails.extend([ordered[-2], ordered[-3]])
-        seen_sids = {it.get("frame_id") for it in sample_items}
-        for ex in extra_tails:
-            if ex.get("frame_id") not in seen_sids:
-                sample_items.append(ex)
-                seen_sids.add(ex.get("frame_id"))
-
-        samples: list[tuple[dict, np.ndarray]] = []
-        for it in sample_items:
-            im = board_crop_loader(it)
-            if im is None or im.size == 0:
-                continue
-            if im.shape[:2] != (h, w):
-                im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
-            samples.append((it, im))
-
-        if len(samples) < 2:
-            return CompositeRecoveryResult(
-                image_bgr=target_bgr,
-                foreground_ratio=0.0,
-                unrecovered_ratio=0.0,
-                needs_review=False,
-                donor_frame_ids=[],
-            )
-
-        is_dark = float(np.median(target_bgr)) < 120.0
-        border_ref_pts = np.concatenate(
-            [im[:12, :, :].reshape(-1, 3) for _, im in samples[: min(6, len(samples))]],
-            axis=0,
-        )
-        top_board_col = np.median(border_ref_pts, axis=0).astype(np.int16)
-
-        def _quick_occ_score(im: np.ndarray) -> float:
-            yc = cv2.cvtColor(im, cv2.COLOR_BGR2YCrCb)
-            sk = (yc[:, :, 1] >= 133) & (yc[:, :, 1] <= 178) & (yc[:, :, 2] >= 77) & (yc[:, :, 2] <= 130)
-            df = np.max(np.abs(im.astype(np.int16) - top_board_col), axis=2) > 24
-            solid_fg = cv2.morphologyEx(df.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((19, 19), np.uint8))
-            return float(np.count_nonzero(sk)) * 3.0 + float(np.count_nonzero(solid_fg))
-
-        ranked_clean = sorted(samples, key=lambda pair: _quick_occ_score(pair[1]))
-        clean_k = max(2, min(len(ranked_clean), max(3, len(ranked_clean) // 4)))
-        clean_only = [im for _, im in ranked_clean[:clean_k]]
-        clean_stack = np.stack(clean_only, axis=0)
-        board_bg = np.percentile(clean_stack, 50 if is_dark else 65, axis=0).astype(np.uint8)
-
-        # Build or align clean teacher-free empty board canvas
-        if video_empty_bg is not None and video_empty_bg.size > 0:
-            empty_bg = (
-                cv2.resize(video_empty_bg, (w, h), interpolation=cv2.INTER_AREA)
-                if video_empty_bg.shape[:2] != (h, w)
-                else video_empty_bg.copy()
-            )
-        else:
-            empty_bg = self.estimate_empty_board_canvas([im for _, im in samples])
-            if empty_bg is None:
-                empty_bg = board_bg.copy()
-
-        # Neutralize any static corner PiP / teacher webcam overlay box first
-        pip_mask, pip_overlaps_text = self.detect_pip_overlay_mask(target_bgr, [im for _, im in samples])
-        working_target = self.neutralize_pip_overlay(target_bgr, pip_mask) if np.count_nonzero(pip_mask) > 0 else target_bgr
-        working_board_bg = self.neutralize_pip_overlay(board_bg, pip_mask) if np.count_nonzero(pip_mask) > 0 else board_bg
-        working_empty_bg = self.neutralize_pip_overlay(empty_bg, pip_mask) if np.count_nonzero(pip_mask) > 0 else empty_bg
-        working_samples = [
-            (it, self.neutralize_pip_overlay(im, pip_mask) if np.count_nonzero(pip_mask) > 0 else im, _quick_occ_score(im))
-            for it, im in samples
-        ]
 
         mw = min(w, 424)
         mh = max(24, int(round(h * (mw / float(max(1, w))))))
@@ -731,10 +671,183 @@ class BoardCompositeService:
                 return msk
             return (cv2.resize(msk, (w, h), interpolation=cv2.INTER_NEAREST) > 127).astype(np.uint8) * 255
 
+        ctx_ready = (
+            section_context is not None
+            and "donor_masks_map" in section_context
+        )
+
+        if not ctx_ready:
+            step = max(1, len(ordered) // 14)
+            sample_items = list(ordered[::step])
+            local_offsets = [-8, -4, -2, 0, 2, 4, 8] if len(ordered) > 20 else list(range(-6, 7, 2))
+            extra_tails = [ordered[0], ordered[-1]]
+            for off in local_offsets:
+                p_idx = target_pos + off
+                if 0 <= p_idx < len(ordered):
+                    extra_tails.append(ordered[p_idx])
+            if len(ordered) >= 4:
+                extra_tails.extend([ordered[-2], ordered[-3]])
+            seen_sids = {it.get("frame_id") for it in sample_items}
+            for ex in extra_tails:
+                if ex.get("frame_id") not in seen_sids:
+                    sample_items.append(ex)
+                    seen_sids.add(ex.get("frame_id"))
+            if len(sample_items) > 22:
+                # Keep tails/locals + evenly spaced backbone up to 22 samples
+                sample_items = sample_items[:14] + extra_tails[:8]
+
+            samples: list[tuple[dict, np.ndarray]] = []
+            seen_loaded: set[str] = set()
+            for it in sample_items:
+                fid_key = str(it.get("frame_id") or it.get("sequence_number") or "")
+                if fid_key in seen_loaded:
+                    continue
+                seen_loaded.add(fid_key)
+                im = board_crop_loader(it)
+                if im is None or im.size == 0:
+                    continue
+                if im.shape[:2] != (h, w):
+                    im = cv2.resize(im, (w, h), interpolation=cv2.INTER_AREA)
+                samples.append((it, im))
+
+            if len(samples) < 2:
+                return CompositeRecoveryResult(
+                    image_bgr=target_bgr,
+                    foreground_ratio=0.0,
+                    unrecovered_ratio=0.0,
+                    needs_review=False,
+                    donor_frame_ids=[],
+                )
+
+            is_dark = float(np.median(_for_mask(target_bgr))) < 120.0
+            border_ref_pts = np.concatenate(
+                [_for_mask(im)[:8, :, :].reshape(-1, 3) for _, im in samples[: min(6, len(samples))]],
+                axis=0,
+            )
+            top_board_col = np.median(border_ref_pts, axis=0).astype(np.int16)
+
+            def _quick_occ_score(im_small: np.ndarray) -> float:
+                yc = cv2.cvtColor(im_small, cv2.COLOR_BGR2YCrCb)
+                sk = (yc[:, :, 1] >= 133) & (yc[:, :, 1] <= 178) & (yc[:, :, 2] >= 77) & (yc[:, :, 2] <= 130)
+                df = np.max(np.abs(im_small.astype(np.int16) - top_board_col), axis=2) > 24
+                solid_fg = cv2.morphologyEx(df.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((11, 11), np.uint8))
+                return float(np.count_nonzero(sk)) * 3.0 + float(np.count_nonzero(solid_fg))
+
+            scored_samples = [
+                (it, im, _for_mask(im), _quick_occ_score(_for_mask(im)))
+                for it, im in samples
+            ]
+            ranked_clean = sorted(scored_samples, key=lambda tup: tup[3])
+            clean_k = max(2, min(8, len(ranked_clean), max(3, len(ranked_clean) // 4)))
+            clean_only = [im for _, im, _, _ in ranked_clean[:clean_k]]
+            clean_stack = np.stack(clean_only, axis=0)
+            board_bg = np.percentile(clean_stack, 50 if is_dark else 65, axis=0).astype(np.uint8)
+
+            # Build or align clean teacher-free empty board canvas
+            if video_empty_bg is not None and video_empty_bg.size > 0:
+                empty_bg = (
+                    cv2.resize(video_empty_bg, (w, h), interpolation=cv2.INTER_AREA)
+                    if video_empty_bg.shape[:2] != (h, w)
+                    else video_empty_bg.copy()
+                )
+            else:
+                empty_bg = self.estimate_empty_board_canvas([im for _, im in samples])
+                if empty_bg is None:
+                    empty_bg = board_bg.copy()
+
+            # Neutralize any static corner PiP / teacher webcam overlay box first
+            pip_mask, pip_overlaps_text = self.detect_pip_overlay_mask(target_bgr, [im for _, im in samples])
+            has_pip = np.count_nonzero(pip_mask) > 0
+            working_board_bg = self.neutralize_pip_overlay(board_bg, pip_mask) if has_pip else board_bg
+            working_empty_bg = self.neutralize_pip_overlay(empty_bg, pip_mask) if has_pip else empty_bg
+
+            work_bg_s = _for_mask(working_board_bg)
+            work_empty_s = _for_mask(working_empty_bg)
+            pip_s = cv2.resize(pip_mask, (mw, mh), interpolation=cv2.INTER_NEAREST) if (need_scale and has_pip) else pip_mask
+            dil_donor_k_s = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
+
+            donor_masks_map: dict[str, tuple[dict, np.ndarray, np.ndarray, float, float, np.ndarray]] = {}
+            for it, im, _, qocc in scored_samples:
+                fid_key = str(it.get("frame_id") or it.get("sequence_number") or "")
+                w_im = self.neutralize_pip_overlay(im, pip_mask) if has_pip else im
+                im_s = _for_mask(w_im)
+                dm_s = self.detect_person_mask(im_s, work_bg_s, work_empty_s, ignore_mask=pip_s)
+                if np.count_nonzero(pip_s) > 0:
+                    dm_s[pip_s > 0] = 0
+                dm_dil_s = cv2.dilate(dm_s, dil_donor_k_s)
+                dm = _to_full_mask(dm_dil_s)
+                dm_ratio = float(np.count_nonzero(dm)) / float(max(1, h * w))
+                donor_masks_map[fid_key] = (it, w_im, dm, qocc, dm_ratio, dm_dil_s)
+
+            if section_context is not None:
+                section_context.update(
+                    {
+                        "hw": (h, w),
+                        "is_dark": is_dark,
+                        "top_board_col": top_board_col,
+                        "pip_mask": pip_mask,
+                        "pip_overlaps_text": pip_overlaps_text,
+                        "has_pip": has_pip,
+                        "working_board_bg": working_board_bg,
+                        "working_empty_bg": working_empty_bg,
+                        "work_bg_s": work_bg_s,
+                        "work_empty_s": work_empty_s,
+                        "pip_s": pip_s,
+                        "dil_donor_k_s": dil_donor_k_s,
+                        "donor_masks_map": donor_masks_map,
+                    }
+                )
+        else:
+            assert section_context is not None
+            ctx_hw = section_context["hw"]
+            is_dark = bool(section_context["is_dark"])
+            top_board_col = section_context["top_board_col"]
+            pip_mask = section_context["pip_mask"]
+            pip_overlaps_text = bool(section_context["pip_overlaps_text"])
+            has_pip = bool(section_context["has_pip"])
+            working_board_bg = section_context["working_board_bg"]
+            working_empty_bg = section_context["working_empty_bg"]
+            work_bg_s = section_context["work_bg_s"]
+            work_empty_s = section_context["work_empty_s"]
+            pip_s = section_context["pip_s"]
+            dil_donor_k_s = section_context["dil_donor_k_s"]
+            donor_masks_map = section_context["donor_masks_map"]
+            if ctx_hw != (h, w):
+                # Align cached section artifacts cleanly when per-frame board_region dims jitter by a few px
+                target_bgr = cv2.resize(target_bgr, (ctx_hw[1], ctx_hw[0]), interpolation=cv2.INTER_AREA)
+                h, w = ctx_hw
+                mw = min(w, 424)
+                mh = max(24, int(round(h * (mw / float(max(1, w))))))
+                need_scale = mw < w
+
+            # Lazily add at most 2 immediate neighbors if section pool is still sparse (< 18 frames)
+            if len(donor_masks_map) < 18:
+                added_nb = 0
+                for off in (-3, 3):
+                    p_idx = target_pos + off
+                    if 0 <= p_idx < len(ordered):
+                        nb_it = ordered[p_idx]
+                        nb_key = str(nb_it.get("frame_id") or nb_it.get("sequence_number") or "")
+                        if nb_key not in donor_masks_map:
+                            nb_im = board_crop_loader(nb_it)
+                            if nb_im is not None and nb_im.size > 0:
+                                if nb_im.shape[:2] != (h, w):
+                                    nb_im = cv2.resize(nb_im, (w, h), interpolation=cv2.INTER_AREA)
+                                w_nb = self.neutralize_pip_overlay(nb_im, pip_mask) if has_pip else nb_im
+                                nb_s = _for_mask(w_nb)
+                                dm_s = self.detect_person_mask(nb_s, work_bg_s, work_empty_s, ignore_mask=pip_s)
+                                if np.count_nonzero(pip_s) > 0:
+                                    dm_s[pip_s > 0] = 0
+                                dm_dil_s = cv2.dilate(dm_s, dil_donor_k_s)
+                                dm = _to_full_mask(dm_dil_s)
+                                dm_ratio = float(np.count_nonzero(dm)) / float(max(1, h * w))
+                                donor_masks_map[nb_key] = (nb_it, w_nb, dm, 0.0, dm_ratio, dm_dil_s)
+                                added_nb += 1
+                                if added_nb >= 2:
+                                    break
+
+        working_target = self.neutralize_pip_overlay(target_bgr, pip_mask) if has_pip else target_bgr
         work_tgt_s = _for_mask(working_target)
-        work_bg_s = _for_mask(working_board_bg)
-        work_empty_s = _for_mask(working_empty_bg)
-        pip_s = cv2.resize(pip_mask, (mw, mh), interpolation=cv2.INTER_NEAREST) if (need_scale and np.count_nonzero(pip_mask) > 0) else pip_mask
 
         target_mask_s = self.detect_person_mask(work_tgt_s, work_bg_s, work_empty_s, ignore_mask=pip_s)
         if np.count_nonzero(pip_s) > 0:
@@ -755,23 +868,20 @@ class BoardCompositeService:
         tgt_ink = cv2.morphologyEx(tgt_v, cv2.MORPH_TOPHAT, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))) > 32
         tgt_chalk_protected = tgt_ink & (target_mask == 0)
 
-        donor_masks = []
-        dil_donor_k_s = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
-        for it, im, qocc in working_samples:
-            im_s = _for_mask(im)
-            dm_s = self.detect_person_mask(im_s, work_bg_s, work_empty_s, ignore_mask=pip_s)
-            if np.count_nonzero(pip_s) > 0:
-                dm_s[pip_s > 0] = 0
-            dm_dil_s = cv2.dilate(dm_s, dil_donor_k_s)
-            dm = _to_full_mask(dm_dil_s)
-            dm_ratio = float(np.count_nonzero(dm)) / float(max(1, h * w))
-            donor_masks.append((it, im, dm, qocc, dm_ratio))
+        donor_masks = list(donor_masks_map.values())
 
         out = working_target.copy()
         recovered_from_donor = np.zeros((h, w), dtype=bool)
         empty_filled_mask = np.zeros((h, w), dtype=bool)
         used_donors: list[str] = []
         target_seq = int(target_item.get("sequence_number", 0))
+        sorted_donors = sorted(
+            donor_masks,
+            key=lambda d: (abs(int(d[0].get("sequence_number", 0)) - target_seq), round(float(d[4]), 2)),
+        )
+        donor_s_stack = np.stack([d[5] > 0 for d in sorted_donors], axis=0) if sorted_donors else np.zeros((0, mh, mw), dtype=bool)
+        sx_f = mw / float(max(1, w))
+        sy_f = mh / float(max(1, h))
 
         num_lbl, labels, _, _ = cv2.connectedComponentsWithStats(target_mask, connectivity=8)
         dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -779,12 +889,27 @@ class BoardCompositeService:
             comp_mask = labels == lbl
             comp_check = cv2.dilate(comp_mask.astype(np.uint8) * 255, dil_kernel) > 0
             denom = float(max(1, int(np.count_nonzero(comp_check))))
+            comp_check_s = (
+                cv2.resize(comp_check.astype(np.uint8) * 255, (mw, mh), interpolation=cv2.INTER_NEAREST) > 0
+                if need_scale
+                else comp_check
+            )
+            denom_s = float(max(1, int(np.count_nonzero(comp_check_s))))
+            empty_check_i16 = None
+            overlaps_s_vec = np.count_nonzero(donor_s_stack[:, comp_check_s], axis=1) / denom_s if len(sorted_donors) else np.zeros((0,))
 
             best_donor = None
             best_score = None
-            for it, im, dmask, _, _ in donor_masks:
+            for d_i in range(len(sorted_donors)):
+                if float(overlaps_s_vec[d_i]) >= 0.08:
+                    continue
+                it, im, dmask, _, _, _ = sorted_donors[d_i]
                 overlap = float(np.count_nonzero((dmask > 0) & comp_check)) / denom
-                donor_dev = float(np.mean(np.abs(im[comp_check].astype(np.int16) - working_empty_bg[comp_check].astype(np.int16))))
+                if overlap >= 0.03:
+                    continue
+                if empty_check_i16 is None:
+                    empty_check_i16 = working_empty_bg[comp_check].astype(np.int16)
+                donor_dev = float(np.mean(np.abs(im[comp_check].astype(np.int16) - empty_check_i16)))
                 sc = (round(overlap, 2), abs(int(it.get("sequence_number", 0)) - target_seq), round(donor_dev, 1))
                 if best_score is None or sc < best_score:
                     best_score = sc
@@ -794,9 +919,13 @@ class BoardCompositeService:
                 donor_it, donor_im, donor_dmask, _ = best_donor
                 usable = comp_mask & (donor_dmask == 0)
                 if np.any(usable):
-                    alpha = cv2.GaussianBlur(usable.astype(np.float32), (9, 9), 0)[..., None]
-                    out = np.clip(
-                        out.astype(np.float32) * (1.0 - alpha) + donor_im.astype(np.float32) * alpha,
+                    ys_u, xs_u = np.where(usable)
+                    by0, by1 = max(0, int(np.min(ys_u)) - 6), min(h, int(np.max(ys_u)) + 7)
+                    bx0, bx1 = max(0, int(np.min(xs_u)) - 6), min(w, int(np.max(xs_u)) + 7)
+                    alpha = cv2.GaussianBlur(usable[by0:by1, bx0:bx1].astype(np.float32), (9, 9), 0)[..., None]
+                    out[by0:by1, bx0:bx1] = np.clip(
+                        out[by0:by1, bx0:bx1].astype(np.float32) * (1.0 - alpha)
+                        + donor_im[by0:by1, bx0:bx1].astype(np.float32) * alpha,
                         0,
                         255,
                     ).astype(np.uint8)
@@ -805,9 +934,9 @@ class BoardCompositeService:
                     if fid and fid not in used_donors:
                         used_donors.append(fid)
             else:
-                # Fine coherent 24x24 tile recovery across all clean donors, falling back cleanly to
+                # Fine coherent tile recovery across pre-sorted clean donors, falling back cleanly to
                 # verified empty_bg only where no donor in the section was unobscured.
-                tile_sz = 24
+                tile_sz = 32 if w <= 640 else 48
                 comp_pixels = working_empty_bg.copy()
                 ys_comp, xs_comp = np.where(comp_mask)
                 if len(ys_comp) > 0:
@@ -816,25 +945,29 @@ class BoardCompositeService:
                     for ty in range(y0_c, y1_c, tile_sz):
                         ty1 = min(y1_c, ty + tile_sz)
                         t_pad_y0, t_pad_y1 = max(0, ty - 6), min(h, ty1 + 6)
+                        sy0 = max(0, int(t_pad_y0 * sy_f) - 1)
+                        sy1 = min(mh, int(t_pad_y1 * sy_f) + 2)
                         for tx in range(x0_c, x1_c, tile_sz):
                             tx1 = min(x1_c, tx + tile_sz)
-                            t_pad_x0, t_pad_x1 = max(0, tx - 6), min(w, tx1 + 6)
                             t_sub = comp_mask[ty:ty1, tx:tx1]
-                            t_cnt = int(np.count_nonzero(t_sub))
-                            if t_cnt == 0:
+                            if not np.any(t_sub):
                                 continue
+                            t_pad_x0, t_pad_x1 = max(0, tx - 6), min(w, tx1 + 6)
+                            sx0 = max(0, int(t_pad_x0 * sx_f) - 1)
+                            sx1 = min(mw, int(t_pad_x1 * sx_f) + 2)
+                            pad_s_area = max(1, (sy1 - sy0) * (sx1 - sx0))
+                            dm_counts_s = np.count_nonzero(donor_s_stack[:, sy0:sy1, sx0:sx1], axis=(1, 2))
+                            cand_d_idxs = np.where(dm_counts_s <= int(pad_s_area * 0.04) + 1)[0]
                             tile_donor = None
-                            tile_score = None
-                            for it, im, dmask, _, dm_ratio in donor_masks:
+                            for d_i in cand_d_idxs:
+                                it, im, dmask, _, _, _ = sorted_donors[int(d_i)]
                                 dm_pad = dmask[t_pad_y0:t_pad_y1, t_pad_x0:t_pad_x1]
                                 if int(np.count_nonzero(dm_pad > 0)) > int(dm_pad.size * 0.01):
                                     continue
                                 if np.any(dmask[ty:ty1, tx:tx1][t_sub] > 0):
                                     continue
-                                sc_t = (abs(int(it.get("sequence_number", 0)) - target_seq), round(dm_ratio, 2))
-                                if tile_score is None or sc_t < tile_score:
-                                    tile_score = sc_t
-                                    tile_donor = (it, im, dmask)
+                                tile_donor = (it, im, dmask)
+                                break
                             if tile_donor is not None:
                                 dit, dim, _ = tile_donor
                                 comp_pixels[ty:ty1, tx:tx1][t_sub] = dim[ty:ty1, tx:tx1][t_sub]
@@ -845,14 +978,15 @@ class BoardCompositeService:
                             else:
                                 empty_filled_mask[ty:ty1, tx:tx1][t_sub] = True
 
-                    replace_mask = comp_mask
-                    if np.any(replace_mask):
-                        alpha = cv2.GaussianBlur(replace_mask.astype(np.float32), (9, 9), 0)[..., None]
-                        out = np.clip(
-                            out.astype(np.float32) * (1.0 - alpha) + comp_pixels.astype(np.float32) * alpha,
-                            0,
-                            255,
-                        ).astype(np.uint8)
+                    by0, by1 = max(0, y0_c - 6), min(h, y1_c + 6)
+                    bx0, bx1 = max(0, x0_c - 6), min(w, x1_c + 6)
+                    alpha = cv2.GaussianBlur(comp_mask[by0:by1, bx0:bx1].astype(np.float32), (9, 9), 0)[..., None]
+                    out[by0:by1, bx0:bx1] = np.clip(
+                        out[by0:by1, bx0:bx1].astype(np.float32) * (1.0 - alpha)
+                        + comp_pixels[by0:by1, bx0:bx1].astype(np.float32) * alpha,
+                        0,
+                        255,
+                    ).astype(np.uint8)
 
         # Only flag needs_review if empty_bg-filled pixels actually sit right next to truncated external writing
         truncated_writing = False
@@ -1195,8 +1329,12 @@ class BoardCompositeService:
                         parts.append(t_mix)
             return self._normalize_fraction_devanagari_digits(" ".join(parts).strip())
 
-        t_mix, c_mix, d_mix, _ = self._ocr_seg_data(paper, "eng+hin", clamp_white=False)
-        t_eng, c_eng, d_eng, up = self._ocr_seg_data(paper, "eng", clamp_white=False)
+        t_mix, c_mix, d_mix, up = self._ocr_seg_data(paper, "eng+hin", clamp_white=False)
+        dev_words_fast = re.findall(r"[\u0900-\u097F]{2,}", t_mix)
+        if c_mix >= 88.0 and "/" not in t_mix and not _OPTION_PREFIX_RE.match(t_mix):
+            t_eng, c_eng, d_eng = t_mix, (0.0 if dev_words_fast else c_mix), d_mix
+        else:
+            t_eng, c_eng, d_eng, up = self._ocr_seg_data(paper, "eng", clamp_white=False)
 
         if _OPTION_PREFIX_RE.match(t_eng) or ("/" in t_eng) or ("/" in t_mix):
             slash_x_lo, slash_x_hi = None, None
@@ -1326,17 +1464,40 @@ class BoardCompositeService:
             return []
         v = np.max(zone, axis=2)
         op = cv2.MORPH_TOPHAT if is_dark else cv2.MORPH_BLACKHAT
-        fg = cv2.morphologyEx(v, op, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))) > 44
+        fg_morph = cv2.morphologyEx(v, op, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25)))
+        fg = fg_morph > 44
         bands = self._split_row_bands(fg, max_single_band_h=max_single_band_h)
+        if not bands:
+            return []
+
+        if len(bands) > 2:
+            ys_all = np.any(fg, axis=1)
+            xs_all = np.any(fg, axis=0)
+            if not np.any(ys_all) or not np.any(xs_all):
+                return []
+            y_lo = int(np.where(ys_all)[0][0])
+            y_hi = int(np.where(ys_all)[0][-1]) + 1
+            x_lo = int(np.where(xs_all)[0][0])
+            x_hi = int(np.where(xs_all)[0][-1]) + 1
+            z_paper = 255 - np.clip(fg_morph[y_lo:y_hi, x_lo:x_hi].astype(np.float32) * 1.5, 0, 255).astype(np.uint8)
+            z_txt, _, _, _ = self._ocr_seg_data(z_paper, "eng+hin", clamp_white=False)
+            z_words = re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", z_txt)
+            z_long = [w_tok for w_tok in z_words if len(w_tok) >= 3]
+            if len(z_words) < 2 and len(z_long) == 0:
+                return []
 
         lines: list[str] = []
         margin_col_samples: list[int] = []
         max_gap = max(72, int(zone.shape[1] * 0.13)) if enforce_margin_filter else zone.shape[1]
-        for y0, y1 in bands:
+        cand_bands = bands[:20]
+        junk_streak = 0
+        for y0, y1 in cand_bands:
+            if (y1 - y0) < 12:
+                continue
             band = zone[y0:y1, :]
             col_fg = np.sum(fg[y0:y1, :], axis=0) > 0
             active_xs = np.where(col_fg)[0]
-            if len(active_xs) == 0:
+            if len(active_xs) < 12 or (int(active_xs[-1]) - int(active_xs[0])) < 20:
                 continue
             first_x = int(active_xs[0])
             if enforce_margin_filter:
@@ -1363,7 +1524,10 @@ class BoardCompositeService:
                             cut_x = cx - run_zero + 6
                             break
 
-            sub_band = band[:, :min(zone.shape[1], cut_x)]
+            sub_w = min(zone.shape[1], cut_x)
+            if (sub_w - first_x) < 20 or int(np.count_nonzero(fg[y0:y1, first_x:sub_w])) < 24:
+                continue
+            sub_band = band[:, :sub_w]
             # Mask small isolated circular left-edge bullet dots when reading clean bulleted columns
             if normalize_bullets:
                 sub_band = sub_band.copy()
@@ -1385,13 +1549,19 @@ class BoardCompositeService:
 
             line_txt = self._read_clean_line(sub_band, is_dark)
             if (
-                not line_txt
-                or re.search(r"[\[\]|]|^[¢£€\{]", line_txt)
-                or (_OPTION_PREFIX_RE.match(line_txt) and not re.search(r"[\u0900-\u097F]{2,}", line_txt))
+                (not line_txt and len(cand_bands) <= 14 and int(np.count_nonzero(fg[y0:y1, first_x:sub_w])) >= 90)
+                or (line_txt and re.search(r"[\[\]|]|^[¢£€\{]", line_txt))
+                or (line_txt and _OPTION_PREFIX_RE.match(line_txt) and not re.search(r"[\u0900-\u097F]{2,}", line_txt))
             ):
                 sup_txt = self._read_clean_line(sub_band, is_dark, suppress_boxes=True)
                 if sup_txt and (not line_txt or len(re.findall(r"[A-Za-z0-9\u0900-\u097F]", sup_txt)) >= len(re.findall(r"[A-Za-z0-9\u0900-\u097F]", line_txt))):
                     line_txt = sup_txt
+            if line_txt and len(re.findall(r"[A-Za-z0-9\u0900-\u097F]{2,}", line_txt)) >= 1:
+                junk_streak = 0
+            else:
+                junk_streak += 1
+                if junk_streak >= 6 and not lines:
+                    break
             if line_txt:
                 if has_bullet_dot or (normalize_bullets and re.match(r"^[•\*¢£०७eEoO]\s+[A-Z0-9]", line_txt)):
                     # Strip any residual spurious single-symbol bullet echo and prepend clean standard bullet

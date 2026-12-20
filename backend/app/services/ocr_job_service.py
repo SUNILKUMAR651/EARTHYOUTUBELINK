@@ -1,10 +1,11 @@
 from difflib import SequenceMatcher
 import hashlib
 import logging
+import os
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -378,6 +379,7 @@ class OCRJobService:
         video_board_region: BoardRegionSchema | None = None,
         video_exclusions: list[ExcludedRegionSchema] | None = None,
         saved_video_manual_region: BoardRegionSchema | None = None,
+        prev_frame_meta: ExtractedFrameMetadata | None = None,
     ) -> tuple[FrameOCRResult, object | None]:
         t0 = time.monotonic()
         api_prefix = self.settings.api_v1_prefix.rstrip("/")
@@ -395,6 +397,18 @@ class OCRJobService:
             frame_bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if frame_bgr is None or frame_bgr.size == 0:
                 raise RuntimeError(f"Frame image '{img_path.name}' could not be decoded.")
+
+            if prev_bgr is None and prev_frame_meta is not None:
+                try:
+                    prev_img_path, _ = self.frame_storage.resolve_frame_image_path(
+                        video_id=video_id,
+                        frame_id=prev_frame_meta.frame_id,
+                        kind="original",
+                        run_id=extraction_run_id,
+                    )
+                    prev_bgr = cv2.imread(str(prev_img_path), cv2.IMREAD_COLOR)
+                except Exception:
+                    prev_bgr = None
 
             effective_manual = manual_region or saved_video_manual_region
             sig = self._compute_input_signature(
@@ -415,7 +429,9 @@ class OCRJobService:
                 enable_banner_exclusion=self.settings.ocr_enable_banner_exclusion,
                 enable_teacher_masking=self.settings.ocr_enable_teacher_masking,
             )
-            pre_res = self.pre_service.prepare_variants(board_out.cleaned_bgr)
+            pre_res, fallback_variants_fn = self.pre_service.prepare_primary_and_lazy_fallbacks(
+                board_out.cleaned_bgr
+            )
             ocr_out = self.ocr_service.extract_text_from_variants(
                 variants=pre_res.variants,
                 base_pre_meta=pre_res.metadata,
@@ -427,6 +443,7 @@ class OCRJobService:
                 is_low_quality_frame=frame_meta.is_low_quality,
                 occlusion_ratio=board_out.metadata.occlusion_ratio,
                 original_cropped_bgr=board_out.cropped_bgr,
+                fallback_variants_fn=fallback_variants_fn,
             )
             self.ocr_storage.save_processed_image(
                 video_id=video_id,
@@ -575,7 +592,15 @@ class OCRJobService:
             detected_video_exclusions: list[ExcludedRegionSchema] = []
             if saved_video_region is None and self.settings.ocr_enable_banner_exclusion:
                 _, all_manifest_frames = self.frame_storage.load_manifest(video_id, run_id=extraction_run_id)
-                sample_frames = all_manifest_frames if len(all_manifest_frames) >= 2 else targets
+                sample_pool = all_manifest_frames if len(all_manifest_frames) >= 2 else targets
+                if len(sample_pool) > 16:
+                    idxs = {
+                        int(round(i * (len(sample_pool) - 1) / 15.0))
+                        for i in range(16)
+                    }
+                    sample_frames = [sample_pool[i] for i in sorted(idxs)]
+                else:
+                    sample_frames = sample_pool
                 sample_paths: list[Path] = []
                 for sf in sample_frames:
                     try:
@@ -629,148 +654,198 @@ class OCRJobService:
             failed_count = 0
             low_conf_count = 0
             review_count = 0
-            prev_bgr = None
             batch_size = max(1, int(self.settings.ocr_batch_size))
+            frame_workers = min(6, max(2, os.cpu_count() or 4))
+            prev_meta_by_fid = {
+                targets[i].frame_id: (targets[i - 1] if i > 0 else None)
+                for i in range(len(targets))
+            }
 
-            for b_start in range(0, len(targets), batch_size):
-                batch = targets[b_start : b_start + batch_size]
-                for idx, frame_meta in enumerate(batch):
-                    if cancel_event.is_set():
-                        raise InterruptedError("OCR job was cancelled by user request.")
-                    if (time.monotonic() - start_mono) > float(self.settings.ocr_processing_timeout_seconds):
-                        raise TimeoutError("OCR processing exceeded configured timeout.")
-
-                    # Incremental stage display
-                    stage_pct = 5 + int((processed_so_far / float(max(1, len(targets)))) * 90)
-                    phase_enum = (
-                        OCRJobStatusEnum.DETECTING_BOARD_REGION
-                        if idx % 3 == 0
-                        else (
-                            OCRJobStatusEnum.PREPROCESSING_IMAGES
-                            if idx % 3 == 1
-                            else OCRJobStatusEnum.EXTRACTING_TEXT
-                        )
+            def _record_result(frame_meta: ExtractedFrameMetadata, res: FrameOCRResult) -> None:
+                nonlocal processed_so_far, succ_count, failed_count, low_conf_count, review_count
+                if frame_meta.frame_id in prev_by_fid:
+                    prev_item = prev_by_fid[frame_meta.frame_id]
+                    res.baseline_raw_text = (
+                        prev_item.baseline_raw_text
+                        if prev_item.baseline_raw_text is not None
+                        else prev_item.raw_text
                     )
-                    if processed_so_far == 0 or processed_so_far % 3 == 0:
-                        self.ocr_storage.save_status(
-                            OCRJobStatusResponse(
+                    res.baseline_validated_text = (
+                        prev_item.baseline_validated_text
+                        if prev_item.baseline_validated_text is not None
+                        else (prev_item.validated_text or prev_item.raw_text)
+                    )
+                    res.baseline_ocr_confidence = (
+                        prev_item.baseline_ocr_confidence
+                        if prev_item.baseline_ocr_confidence is not None
+                        else prev_item.ocr_confidence
+                    )
+                if frame_meta.frame_id in manual_corrections:
+                    corr = manual_corrections[frame_meta.frame_id]
+                    res.has_manual_correction = True
+                    res.corrected_text = str(corr.get("corrected_text", ""))
+                    res.correction_note = corr.get("correction_note")
+
+                results_by_fid[frame_meta.frame_id] = res
+                processed_so_far += 1
+                if res.processing_status == FrameOCRStatusEnum.SUCCESS:
+                    succ_count += 1
+                elif res.processing_status == FrameOCRStatusEnum.LOW_CONFIDENCE:
+                    low_conf_count += 1
+                elif res.processing_status == FrameOCRStatusEnum.FAILED:
+                    failed_count += 1
+                if res.review_required:
+                    review_count += 1
+
+            def _publish_progress(frame_meta: ExtractedFrameMetadata, idx_hint: int) -> None:
+                stage_pct = 5 + int((processed_so_far / float(max(1, len(targets)))) * 90)
+                phase_enum = (
+                    OCRJobStatusEnum.DETECTING_BOARD_REGION
+                    if idx_hint % 3 == 0
+                    else (
+                        OCRJobStatusEnum.PREPROCESSING_IMAGES
+                        if idx_hint % 3 == 1
+                        else OCRJobStatusEnum.EXTRACTING_TEXT
+                    )
+                )
+                self.ocr_storage.save_status(
+                    OCRJobStatusResponse(
+                        video_id=video_id,
+                        project_id=request.project_id,
+                        ocr_run_id=ocr_run_id,
+                        status=phase_enum,
+                        phase=f"Phase 5 ({phase_enum.value.replace('_', ' ').title()})",
+                        progress_percent=min(95, stage_pct),
+                        total_frames=len(targets),
+                        processed_frames=processed_so_far,
+                        successful_frames=succ_count,
+                        failed_frames=failed_count,
+                        low_confidence_frames=low_conf_count,
+                        review_required_frames=review_count,
+                        elapsed_seconds=round(time.monotonic() - start_mono, 2),
+                        current_activity=(
+                            f"Processing frame #{frame_meta.sequence_number} "
+                            f"({frame_meta.formatted_timestamp}) [{min(len(targets), processed_so_far + 1)}/{len(targets)}]..."
+                        ),
+                        can_cancel=True,
+                        can_retry=False,
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
+
+            with ThreadPoolExecutor(max_workers=frame_workers, thread_name_prefix="bv-ocr-frame") as frame_pool:
+                for b_start in range(0, len(targets), batch_size):
+                    batch = targets[b_start : b_start + batch_size]
+                    pending_items: list[tuple[int, ExtractedFrameMetadata]] = []
+
+                    for idx, frame_meta in enumerate(batch):
+                        if cancel_event.is_set():
+                            raise InterruptedError("OCR job was cancelled by user request.")
+                        if (time.monotonic() - start_mono) > float(self.settings.ocr_processing_timeout_seconds):
+                            raise TimeoutError("OCR processing exceeded configured timeout.")
+
+                        manual_reg = manual_regions.get(frame_meta.frame_id)
+                        effective_manual = manual_reg or saved_video_region
+                        reused = False
+                        if not request.force_reprocess and frame_meta.frame_id in prev_by_fid:
+                            prev_res = prev_by_fid[frame_meta.frame_id]
+                            if prev_res.processing_status != FrameOCRStatusEnum.FAILED:
+                                try:
+                                    img_path, _ = self.frame_storage.resolve_frame_image_path(
+                                        video_id, frame_meta.frame_id, "original", extraction_run_id
+                                    )
+                                    sig = self._compute_input_signature(
+                                        img_path,
+                                        languages,
+                                        threshold,
+                                        effective_manual,
+                                        self.settings.ocr_enable_banner_exclusion,
+                                        self.settings.ocr_enable_teacher_masking,
+                                    )
+                                    if sig == prev_res.input_signature and self.ocr_storage.copy_processed_image(
+                                        video_id, prev_res.ocr_run_id, ocr_run_id, frame_meta.frame_id
+                                    ):
+                                        res = prev_res.model_copy(
+                                            update={
+                                                "ocr_run_id": ocr_run_id,
+                                                "processed_image_url": (
+                                                    f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/processed-image?run_id={ocr_run_id}"
+                                                ),
+                                                "mask_image_url": (
+                                                    f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/mask-image?run_id={ocr_run_id}"
+                                                    if prev_res.mask_image_url
+                                                    else None
+                                                ),
+                                                "equation_crop_url": (
+                                                    f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/equation-crop?run_id={ocr_run_id}"
+                                                    if prev_res.equation_crop_url
+                                                    else None
+                                                ),
+                                            }
+                                        )
+                                        reused = True
+                                        reused_count += 1
+                                        _record_result(frame_meta, res)
+                                        if processed_so_far == 1 or processed_so_far % 3 == 0:
+                                            _publish_progress(frame_meta, idx)
+                                except Exception:
+                                    reused = False
+
+                        if not reused:
+                            pending_items.append((idx, frame_meta))
+
+                    if pending_items:
+                        _publish_progress(pending_items[0][1], pending_items[0][0])
+                        if len(pending_items) == 1:
+                            idx0, fm0 = pending_items[0]
+                            res0, _ = self._process_single_frame(
                                 video_id=video_id,
                                 project_id=request.project_id,
+                                extraction_run_id=extraction_run_id,
                                 ocr_run_id=ocr_run_id,
-                                status=phase_enum,
-                                phase=f"Phase 5 ({phase_enum.value.replace('_', ' ').title()})",
-                                progress_percent=min(95, stage_pct),
-                                total_frames=len(targets),
-                                processed_frames=processed_so_far,
-                                successful_frames=succ_count,
-                                failed_frames=failed_count,
-                                low_confidence_frames=low_conf_count,
-                                review_required_frames=review_count,
-                                elapsed_seconds=round(time.monotonic() - start_mono, 2),
-                                current_activity=(
-                                    f"Processing frame #{frame_meta.sequence_number} "
-                                    f"({frame_meta.formatted_timestamp}) [{processed_so_far + 1}/{len(targets)}]..."
-                                ),
-                                can_cancel=True,
-                                can_retry=False,
-                                updated_at=datetime.now(timezone.utc),
+                                frame_meta=fm0,
+                                languages=languages,
+                                threshold=threshold,
+                                manual_region=manual_regions.get(fm0.frame_id),
+                                prev_bgr=None,
+                                video_board_region=detected_video_region,
+                                video_exclusions=detected_video_exclusions,
+                                saved_video_manual_region=saved_video_region,
+                                prev_frame_meta=prev_meta_by_fid.get(fm0.frame_id),
                             )
-                        )
-
-                    manual_reg = manual_regions.get(frame_meta.frame_id)
-                    effective_manual = manual_reg or saved_video_region
-                    reused = False
-                    if not request.force_reprocess and frame_meta.frame_id in prev_by_fid:
-                        prev_res = prev_by_fid[frame_meta.frame_id]
-                        if prev_res.processing_status != FrameOCRStatusEnum.FAILED:
-                            try:
-                                img_path, _ = self.frame_storage.resolve_frame_image_path(
-                                    video_id, frame_meta.frame_id, "original", extraction_run_id
-                                )
-                                sig = self._compute_input_signature(
-                                    img_path,
+                            _record_result(fm0, res0)
+                        else:
+                            fut_map = {
+                                frame_pool.submit(
+                                    self._process_single_frame,
+                                    video_id,
+                                    request.project_id,
+                                    extraction_run_id,
+                                    ocr_run_id,
+                                    fm,
                                     languages,
                                     threshold,
-                                    effective_manual,
-                                    self.settings.ocr_enable_banner_exclusion,
-                                    self.settings.ocr_enable_teacher_masking,
-                                )
-                                if sig == prev_res.input_signature and self.ocr_storage.copy_processed_image(
-                                    video_id, prev_res.ocr_run_id, ocr_run_id, frame_meta.frame_id
-                                ):
-                                    res = prev_res.model_copy(
-                                        update={
-                                            "ocr_run_id": ocr_run_id,
-                                            "processed_image_url": (
-                                                f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/processed-image?run_id={ocr_run_id}"
-                                            ),
-                                            "mask_image_url": (
-                                                f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/mask-image?run_id={ocr_run_id}"
-                                                if prev_res.mask_image_url
-                                                else None
-                                            ),
-                                            "equation_crop_url": (
-                                                f"{self.settings.api_v1_prefix.rstrip('/')}/video/{video_id}/ocr/results/{frame_meta.frame_id}/equation-crop?run_id={ocr_run_id}"
-                                                if prev_res.equation_crop_url
-                                                else None
-                                            ),
-                                        }
-                                    )
-                                    reused = True
-                                    reused_count += 1
-                            except Exception:
-                                reused = False
-
-                    if not reused:
-                        res, prev_bgr = self._process_single_frame(
-                            video_id=video_id,
-                            project_id=request.project_id,
-                            extraction_run_id=extraction_run_id,
-                            ocr_run_id=ocr_run_id,
-                            frame_meta=frame_meta,
-                            languages=languages,
-                            threshold=threshold,
-                            manual_region=manual_reg,
-                            prev_bgr=prev_bgr,
-                            video_board_region=detected_video_region,
-                            video_exclusions=detected_video_exclusions,
-                            saved_video_manual_region=saved_video_region,
-                        )
-
-                    # Preserve prior baseline for before/after comparison & carry over manual edits cleanly
-                    if frame_meta.frame_id in prev_by_fid:
-                        prev_item = prev_by_fid[frame_meta.frame_id]
-                        res.baseline_raw_text = (
-                            prev_item.baseline_raw_text
-                            if prev_item.baseline_raw_text is not None
-                            else prev_item.raw_text
-                        )
-                        res.baseline_validated_text = (
-                            prev_item.baseline_validated_text
-                            if prev_item.baseline_validated_text is not None
-                            else (prev_item.validated_text or prev_item.raw_text)
-                        )
-                        res.baseline_ocr_confidence = (
-                            prev_item.baseline_ocr_confidence
-                            if prev_item.baseline_ocr_confidence is not None
-                            else prev_item.ocr_confidence
-                        )
-                    if frame_meta.frame_id in manual_corrections:
-                        corr = manual_corrections[frame_meta.frame_id]
-                        res.has_manual_correction = True
-                        res.corrected_text = str(corr.get("corrected_text", ""))
-                        res.correction_note = corr.get("correction_note")
-
-                    results_by_fid[frame_meta.frame_id] = res
-                    processed_so_far += 1
-                    if res.processing_status == FrameOCRStatusEnum.SUCCESS:
-                        succ_count += 1
-                    elif res.processing_status == FrameOCRStatusEnum.LOW_CONFIDENCE:
-                        low_conf_count += 1
-                    elif res.processing_status == FrameOCRStatusEnum.FAILED:
-                        failed_count += 1
-                    if res.review_required:
-                        review_count += 1
+                                    manual_regions.get(fm.frame_id),
+                                    None,
+                                    detected_video_region,
+                                    detected_video_exclusions,
+                                    saved_video_region,
+                                    prev_meta_by_fid.get(fm.frame_id),
+                                ): (idx_item, fm)
+                                for idx_item, fm in pending_items
+                            }
+                            for fut in as_completed(fut_map):
+                                if cancel_event.is_set():
+                                    for pending_fut in fut_map:
+                                        pending_fut.cancel()
+                                    raise InterruptedError("OCR job was cancelled by user request.")
+                                if (time.monotonic() - start_mono) > float(self.settings.ocr_processing_timeout_seconds):
+                                    raise TimeoutError("OCR processing exceeded configured timeout.")
+                                idx_item, fm = fut_map[fut]
+                                res_item, _ = fut.result()
+                                _record_result(fm, res_item)
+                                if processed_so_far == 1 or processed_so_far % 2 == 0 or processed_so_far == len(targets):
+                                    _publish_progress(fm, idx_item)
 
             ordered_results = sorted(
                 results_by_fid.values(),
