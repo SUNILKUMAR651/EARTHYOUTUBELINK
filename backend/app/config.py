@@ -29,6 +29,9 @@ class Settings(BaseSettings):
     authorized_media_dir: str = ""
     ytdlp_path: str = "yt-dlp"
     ytdlp_max_height: int = 720
+    ytdlp_cookies_file: str = ""
+    ytdlp_proxy: str = ""
+    ytdlp_force_ipv4: bool = True
     enable_ytdlp_ingestion: bool = False
 
     # Phase 4: Intelligent Frame Extraction configuration
@@ -192,6 +195,20 @@ class Settings(BaseSettings):
         raw_path = Path(raw)
         path = raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve()
         return path if path.is_dir() else None
+
+    @property
+    def resolved_ytdlp_cookies_file(self) -> Path | None:
+        candidates: list[Path] = []
+        raw = self.ytdlp_cookies_file.strip()
+        if raw:
+            raw_path = Path(raw)
+            candidates.append(raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve())
+        candidates.append((self.upload_path.parent / "youtube_cookies.txt").resolve())
+        candidates.append((self.output_path / "youtube_cookies.txt").resolve())
+        for path in candidates:
+            if path.is_file() and path.stat().st_size > 0:
+                return path
+        return None
 
     @property
     def resolved_tessdata_dir(self) -> Path | None:

@@ -44,6 +44,7 @@ class YouTubeIngestionCapabilitiesResponse(BaseModel):
     authorized_library_configured: bool = False
     authorized_direct_media_url_supported: bool = True
     ytdlp_ingestion_supported: bool = False
+    ytdlp_cookies_configured: bool = False
     supported_methods: list[str]
     unified_pipeline_stages: list[str] = Field(
         default_factory=lambda: [

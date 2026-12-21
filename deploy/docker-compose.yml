@@ -36,6 +36,9 @@ services:
       TESSDATA_DIR: assets/tessdata
       YTDLP_PATH: yt-dlp
       YTDLP_MAX_HEIGHT: ${YTDLP_MAX_HEIGHT:-720}
+      YTDLP_COOKIES_FILE: ${YTDLP_COOKIES_FILE:-/data/youtube_cookies.txt}
+      YTDLP_PROXY: ${YTDLP_PROXY:-}
+      YTDLP_FORCE_IPV4: ${YTDLP_FORCE_IPV4:-true}
       ENABLE_YTDLP_INGESTION: "true"
       YOUTUBE_API_KEY: ${YOUTUBE_API_KEY:-}
       SMTP_HOST: ${SMTP_HOST:-}

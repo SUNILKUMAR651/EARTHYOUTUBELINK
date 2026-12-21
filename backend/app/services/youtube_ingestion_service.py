@@ -96,9 +96,10 @@ class YouTubeIngestionService:
     def _resolve_js_runtime_arg() -> str | None:
         node_bin = shutil.which("node")
         if not node_bin:
-            win_node = Path(r"C:\Program Files\nodejs\node.exe")
-            if win_node.is_file():
-                node_bin = str(win_node)
+            for cand_node in (Path("/usr/local/bin/node"), Path(r"C:\Program Files\nodejs\node.exe")):
+                if cand_node.is_file():
+                    node_bin = str(cand_node)
+                    break
         if node_bin:
             return f"node:{node_bin}"
         deno_bin = shutil.which("deno")
@@ -141,13 +142,22 @@ class YouTubeIngestionService:
                 tmp.unlink(missing_ok=True)
 
     @staticmethod
-    def _format_ytdlp_error(raw_lines: list[str]) -> str:
+    def _format_ytdlp_error(raw_lines: list[str], cookies_configured: bool = False) -> str:
         joined = "\n".join(raw_lines)
         lower = joined.lower()
-        if "sign in to confirm" in lower or "not a bot" in lower or "cookies" in lower:
+        if "sign in to confirm" in lower or "not a bot" in lower or (
+            "cookies" in lower and ("failed" in lower or "invalid" in lower or "required" in lower)
+        ):
+            if cookies_configured:
+                return (
+                    "YouTube rejected or expired the configured server cookies (bot verification / sign-in required). "
+                    "Refresh /data/youtube_cookies.txt from a signed-in browser session, or download the video locally "
+                    "and attach it via Associate Authorized Video."
+                )
             return (
-                "YouTube requested bot verification / sign-in for automated download on this link. "
-                "Please download the video in your browser and attach it via Associate Authorized Video."
+                "YouTube requested bot verification / sign-in for automated download from the server IP. "
+                "Either download the video in your browser and attach it via Associate Authorized Video, "
+                "or mount an authenticated YouTube cookies file at YTDLP_COOKIES_FILE (/data/youtube_cookies.txt)."
             )
         if "private video" in lower or "members-only" in lower:
             return "This YouTube video is private or members-only and cannot be downloaded."
@@ -180,6 +190,7 @@ class YouTubeIngestionService:
             authorized_library_configured=auth_enabled,
             authorized_direct_media_url_supported=True,
             ytdlp_ingestion_supported=ytdlp_enabled,
+            ytdlp_cookies_configured=self.settings.resolved_ytdlp_cookies_file is not None,
             supported_methods=methods,
             limitation_reason=self.DEFAULT_LIMITATION_REASON,
             fallback_method="associate_local_video",
@@ -769,14 +780,26 @@ class YouTubeIngestionService:
             "--no-update",
             "--newline",
             "--progress",
-            "--force-ipv4",
+        ]
+        if self.settings.ytdlp_force_ipv4:
+            base_cmd.append("--force-ipv4")
+        base_cmd.extend([
             "--retries",
             "3",
             "--fragment-retries",
             "3",
             "--max-filesize",
             f"{self.settings.max_upload_size_mb}M",
-        ]
+        ])
+        temp_cookies_path: Path | None = None
+        cookies_src = self.settings.resolved_ytdlp_cookies_file
+        if cookies_src is not None:
+            temp_cookies_path = uploads_dir / f"{prefix}_cookies.txt"
+            shutil.copyfile(cookies_src, temp_cookies_path)
+            base_cmd.extend(["--cookies", str(temp_cookies_path)])
+        proxy_val = self.settings.ytdlp_proxy.strip()
+        if proxy_val:
+            base_cmd.extend(["--proxy", proxy_val])
         js_runtime = self._resolve_js_runtime_arg()
         if js_runtime:
             base_cmd.extend(["--js-runtimes", js_runtime])
@@ -886,7 +909,9 @@ class YouTubeIngestionService:
                     break
 
             if not succeeded or downloaded_path is None:
-                raise RuntimeError(self._format_ytdlp_error(captured_lines))
+                raise RuntimeError(
+                    self._format_ytdlp_error(captured_lines, cookies_configured=(temp_cookies_path is not None))
+                )
 
             self._write_download_state(
                 project_id,

@@ -1,3 +1,5 @@
+FROM node:22-bookworm-slim AS nodebin
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -5,17 +7,21 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
-    nodejs \
     tesseract-ocr \
     tesseract-ocr-eng \
     tesseract-ocr-hin \
     fonts-noto-core \
     fonts-dejavu-core \
+    libatomic1 \
     libgomp1 \
     libgl1 \
     libglib2.0-0 \
+    ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
+
+# Install Node.js 22 LTS runtime required by yt-dlp-ejs (Debian bookworm apt nodejs v18 is too old)
+COPY --from=nodebin /usr/local/bin/node /usr/local/bin/node
 
 WORKDIR /app/backend
 

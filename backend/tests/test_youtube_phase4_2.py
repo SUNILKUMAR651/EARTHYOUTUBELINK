@@ -478,3 +478,89 @@ def test_concurrent_video_metadata_and_project_store_atomic_writes(tmp_path: Pat
     final_meta = vsvc._read_metadata_file(test_vid)
     assert final_meta["status"] == "validating"
     assert len(psvc.list_projects()) == 1
+
+
+def test_youtube_ytdlp_cookies_proxy_and_ipv6_options(tmp_path: Path) -> None:
+    """Ensure configured YouTube cookies file & proxy are forwarded safely via temp copy without mutating source."""
+    fake_ytdlp = tmp_path / "yt-dlp.exe"
+    fake_ytdlp.write_text("stub", encoding="utf-8")
+    cookies_file = tmp_path / "youtube_cookies.txt"
+    cookies_file.write_text("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t2147483647\tPREF\tTZ=UTC\n", encoding="utf-8")
+
+    s = _test_settings(
+        tmp_path,
+        enable_ytdlp_ingestion=True,
+        ytdlp_path=str(fake_ytdlp),
+        ytdlp_cookies_file=str(cookies_file),
+        ytdlp_proxy="http://proxy.internal:8080",
+        ytdlp_force_ipv4=False,
+    )
+    app.dependency_overrides[get_settings] = lambda: s
+    client = TestClient(app)
+    try:
+        caps = client.get("/api/v1/youtube/ingestion/capabilities").json()
+        assert caps["ytdlp_ingestion_supported"] is True
+        assert caps["ytdlp_cookies_configured"] is True
+
+        yt_proj_id = "yt-phase42-cookies-proxy"
+        proj = {
+            "id": yt_proj_id,
+            "title": "Cookies & Proxy Lecture",
+            "subject": "Physics",
+            "sourceType": "youtube",
+            "youtubeUrl": "https://www.youtube.com/watch?v=e40N_MdZR4I",
+            "youtubeVideoId": "e40N_MdZR4I",
+            "outputMode": "board-exact",
+            "quality": "fast-preview",
+            "preserveIntermediateSteps": True,
+            "flagLowConfidence": True,
+            "createdAt": "2026-12-21T10:00:00Z",
+            "status": "metadata_retrieved",
+        }
+        assert client.post("/api/v1/projects", json=proj).status_code == 200
+
+        seen_cmds: list[list[str]] = []
+        seen_cookie_contents: list[str] = []
+        real_popen = subprocess.Popen
+
+        class _OkProc:
+            def __init__(self, out_mp4: Path) -> None:
+                _make_board_lecture_mp4(out_mp4, seconds=2.0)
+                self.stdout = iter(["[download] 100.0% of 1.00MiB at 10.00MiB/s\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(fake_ytdlp):
+                seen_cmds.append(list(cmd))
+                c_idx = cmd.index("--cookies") + 1
+                seen_cookie_contents.append(Path(cmd[c_idx]).read_text(encoding="utf-8"))
+                out_idx = cmd.index("-o") + 1
+                out_mp4 = Path(cmd[out_idx].replace(".%(ext)s", ".mp4"))
+                return _OkProc(out_mp4)
+            return real_popen(cmd, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=_fake_popen):
+            start_res = client.post(
+                f"/api/v1/youtube/projects/{yt_proj_id}/ingest-youtube",
+                json={"auto_extract_frames": False, "auto_run_ocr": False, "auto_generate_pdf": False},
+            )
+            assert start_res.status_code == 202, start_res.text
+
+            for _ in range(120):
+                st = client.get(f"/api/v1/youtube/projects/{yt_proj_id}/status").json()
+                if st.get("youtube_download_status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.2)
+
+        assert len(seen_cmds) == 1
+        cmd = seen_cmds[0]
+        assert "--force-ipv4" not in cmd
+        assert "--cookies" in cmd and "PREF\tTZ=UTC" in seen_cookie_contents[0]
+        assert cmd[cmd.index("--proxy") + 1] == "http://proxy.internal:8080"
+        # Source cookies file untouched and temp copy cleaned up
+        assert cookies_file.is_file()
+        assert list(s.upload_path.glob("*_cookies.txt")) == []
+    finally:
+        app.dependency_overrides.clear()

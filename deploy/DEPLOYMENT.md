@@ -22,8 +22,8 @@ This guide documents cloning from GitHub and running BoardVerse AI (`backend/` +
    - `FRONTEND_BASE_URL=https://your-domain.com`
    - `NEXT_PUBLIC_API_BASE_URL=/api/v1`
    - `AUTH_COOKIE_SECURE=true` (set `false` ONLY temporarily if testing plain `http://YOUR_VPS_IP:3000` without SSL)
-   - Optional: `YOUTUBE_API_KEY` (richer metadata; `yt-dlp` + `nodejs` EJS runtime works even without an API key) and `SMTP_*` (Gmail App Password for Forgot-Password OTP emails).
-3. Build and start PostgreSQL + FastAPI Backend (with FFmpeg, Node.js, yt-dlp, yt-dlp-ejs, Tesseract `eng+hin`, Noto Devanagari fonts) + Next.js Frontend:
+   - Optional: `YOUTUBE_API_KEY`, `YTDLP_COOKIES_FILE` (defaults to `/data/youtube_cookies.txt` — if YouTube requests sign-in / bot verification from your cloud VPS IP, place Netscape-format `cookies.txt` from a signed-in browser at `/data/youtube_cookies.txt` inside the backend volume), `YTDLP_PROXY`, and `SMTP_*` (Gmail App Password for Forgot-Password OTP emails).
+3. Build and start PostgreSQL + FastAPI Backend (with FFmpeg, Node.js 22 LTS, yt-dlp, yt-dlp-ejs, Tesseract `eng+hin`, Noto Devanagari fonts) + Next.js Frontend:
    ```bash
    docker compose -f deploy/docker-compose.yml up -d --build
    ```
@@ -78,4 +78,9 @@ To explicitly recover unowned local projects for a registered owner:
 
 ## Health Check & Backups
 - **Health Endpoint:** `GET /api/v1/health` (returns HTTP `200`, FFmpeg, FFprobe, OpenCV, Tesseract `eng+hin`, and `fpdf2+uharfbuzz` readiness).
+- **VPS YouTube Sign-In / Bot Check Cookies:** If YouTube flags your cloud VPS IP with bot verification, export Netscape-format `cookies.txt` from a signed-in browser session and place it in the persistent backend `/data` volume:
+  ```bash
+  docker compose --env-file deploy/.env -f deploy/docker-compose.yml cp youtube_cookies.txt backend:/data/youtube_cookies.txt
+  ```
+  The backend automatically detects `/data/youtube_cookies.txt` (`YTDLP_COOKIES_FILE`) without needing a rebuild.
 - **Backup & Restore:** Back up PostgreSQL (`pg_dump -Fc boardverse > boardverse.dump`) alongside the persistent media volumes (`/data/uploads`, `/data/frames`, `/data/ocr`, `/data/outputs`). Restore with `pg_restore -d boardverse boardverse.dump` and rsync/extract media volumes.
