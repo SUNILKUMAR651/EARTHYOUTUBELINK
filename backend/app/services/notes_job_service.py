@@ -552,27 +552,38 @@ class NotesJobService:
                     detail="Another PDF generation job is currently running for this video.",
                 )
 
-            existing_rec = self.notes_storage.load_reconstruction(safe_vid)
-            if (
-                not req.force_regenerate
-                and existing_rec
-                and not existing_rec.is_outdated
-                and existing_rec.summary.source_content_version == live_ver
-            ):
-                history = self.notes_storage.load_pdf_history(safe_vid)
-                for item in history:
-                    if (
-                        not item.is_outdated
-                        and item.output_mode == req.output_mode
-                        and item.source_content_version == live_ver
-                        and item.reconstruction_version == existing_rec.summary.reconstruction_version
-                        and item.quality_gate_passed
-                    ):
+        # Perform disk history/reconstruction checks OUTSIDE _JOB_LOCK to avoid blocking status polls
+        if not req.force_regenerate:
+            history = self.notes_storage.load_pdf_history(safe_vid)
+            candidate_items = [
+                item
+                for item in history
+                if not item.is_outdated
+                and item.output_mode == req.output_mode
+                and item.source_content_version == live_ver
+                and item.quality_gate_passed
+            ]
+            if candidate_items:
+                rec_version = None
+                existing_rec = self.notes_storage.load_reconstruction(safe_vid)
+                if (
+                    existing_rec
+                    and not existing_rec.is_outdated
+                    and existing_rec.summary.source_content_version == live_ver
+                ):
+                    rec_version = existing_rec.summary.reconstruction_version
+                if rec_version is not None:
+                    for item in candidate_items:
+                        if item.reconstruction_version != rec_version:
+                            continue
                         path = self.notes_storage.pdf_file_path(
                             safe_vid, item.pdf_job_id, item.output_mode.value, create=False
                         )
                         try:
-                            if path.is_file() and self.notes_storage.validate_pdf_integrity(path) >= 1:
+                            is_valid_pdf = self.notes_storage.fast_verify_pdf_file(path, item.file_size_bytes)
+                            if not is_valid_pdf and path.is_file():
+                                is_valid_pdf = self.notes_storage.validate_pdf_integrity(path) >= 1
+                            if is_valid_pdf:
                                 ready_st = PDFJobStatusResponse(
                                     video_id=safe_vid,
                                     project_id=item.project_id or req.project_id,

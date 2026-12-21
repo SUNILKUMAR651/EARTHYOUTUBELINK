@@ -1163,15 +1163,21 @@ export async function ensurePdfReady(
     include_timestamps?: boolean;
   }
 ): Promise<PDFJobStatusResponse> {
-  return requestJson<PDFJobStatusResponse>(
-    `/notes/${encodeURIComponent(videoId)}/pdf/ensure`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    },
-    20000
-  );
+  const path = `/notes/${encodeURIComponent(videoId)}/pdf/ensure`;
+  const init: RequestInit = {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  };
+  try {
+    return await requestJson<PDFJobStatusResponse>(path, init, 90000);
+  } catch (err) {
+    if (err instanceof ApiError && err.statusCode === 408) {
+      // Idempotent endpoint: retry once automatically if VPS CPU was momentarily saturated
+      return await requestJson<PDFJobStatusResponse>(path, init, 90000);
+    }
+    throw err;
+  }
 }
 
 export async function generatePdfNotes(
@@ -1190,7 +1196,7 @@ export async function generatePdfNotes(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     },
-    15000
+    60000
   );
 }
 
@@ -1209,7 +1215,7 @@ export async function regeneratePdfNotes(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ...payload, force_regenerate: true }),
     },
-    15000
+    60000
   );
 }
 
@@ -1220,7 +1226,7 @@ export async function getPdfStatus(
   return requestJson<PDFJobStatusResponse>(
     `/notes/${encodeURIComponent(videoId)}/pdf/status`,
     { method: "GET", cache: "no-store", signal },
-    10000
+    30000
   );
 }
 
@@ -1231,7 +1237,7 @@ export async function getPdfHistory(
   return requestJson<PDFHistoryResponse>(
     `/notes/${encodeURIComponent(videoId)}/pdf/history`,
     { method: "GET", cache: "no-store", signal },
-    10000
+    30000
   );
 }
 

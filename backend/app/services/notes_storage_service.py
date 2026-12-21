@@ -267,6 +267,22 @@ class NotesStorageService:
         )
         return updated
 
+    @staticmethod
+    def fast_verify_pdf_file(pdf_path: Path, expected_size_bytes: int | None = None) -> bool:
+        """Fast non-blocking check (<0.1ms) that an already-verified PDF exists and starts with %PDF-."""
+        try:
+            if not pdf_path.is_file():
+                return False
+            st_size = pdf_path.stat().st_size
+            if st_size < 128:
+                return False
+            if expected_size_bytes is not None and expected_size_bytes > 0 and st_size != expected_size_bytes:
+                return False
+            with pdf_path.open("rb") as fh:
+                return fh.read(5) == b"%PDF-"
+        except OSError:
+            return False
+
     def validate_pdf_integrity(self, pdf_path: Path) -> int:
         """Verify generated PDF physically exists, is non-empty, and parses cleanly with >=1 page."""
         if not pdf_path.is_file() or pdf_path.stat().st_size < 128:
