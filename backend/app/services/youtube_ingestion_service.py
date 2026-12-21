@@ -142,22 +142,33 @@ class YouTubeIngestionService:
                 tmp.unlink(missing_ok=True)
 
     @staticmethod
-    def _format_ytdlp_error(raw_lines: list[str], cookies_configured: bool = False) -> str:
+    def _format_ytdlp_error(
+        raw_lines: list[str],
+        cookies_configured: bool = False,
+        invalid_cookies_path: Path | None = None,
+    ) -> str:
         joined = "\n".join(raw_lines)
         lower = joined.lower()
         if "sign in to confirm" in lower or "not a bot" in lower or (
             "cookies" in lower and ("failed" in lower or "invalid" in lower or "required" in lower)
         ):
+            if invalid_cookies_path is not None and not cookies_configured:
+                return (
+                    f"Server cookies file ({invalid_cookies_path.name}) contains no valid YouTube/Google Netscape cookie "
+                    "entries (looks empty or placeholder text). Export fresh cookies via 'Get cookies.txt LOCALLY' "
+                    "from a signed-in Incognito tab into /data/youtube_cookies.txt (or remove the placeholder file), "
+                    "or upload the video via Associate Authorized Video."
+                )
             if cookies_configured:
                 return (
                     "YouTube rejected or expired the configured server cookies (bot verification / sign-in required). "
-                    "Refresh /data/youtube_cookies.txt from a signed-in browser session, or download the video locally "
-                    "and attach it via Associate Authorized Video."
+                    "Refresh /data/youtube_cookies.txt from a signed-in Incognito browser session (then close that window), "
+                    "or download the video locally and attach it via Associate Authorized Video."
                 )
             return (
                 "YouTube requested bot verification / sign-in for automated download from the server IP. "
                 "Either download the video in your browser and attach it via Associate Authorized Video, "
-                "or mount an authenticated YouTube cookies file at YTDLP_COOKIES_FILE (/data/youtube_cookies.txt)."
+                "or mount a valid signed-in YouTube cookies file at YTDLP_COOKIES_FILE (/data/youtube_cookies.txt)."
             )
         if "private video" in lower or "members-only" in lower:
             return "This YouTube video is private or members-only and cannot be downloaded."
@@ -773,7 +784,7 @@ class YouTubeIngestionService:
         )
         fallback_fmt = f"best[height<={max_h}][ext=mp4]/18/best[ext=mp4]/best"
 
-        base_cmd = [
+        base_cmd_anon = [
             ytdlp_bin,
             "--no-playlist",
             "--no-warnings",
@@ -782,8 +793,8 @@ class YouTubeIngestionService:
             "--progress",
         ]
         if self.settings.ytdlp_force_ipv4:
-            base_cmd.append("--force-ipv4")
-        base_cmd.extend([
+            base_cmd_anon.append("--force-ipv4")
+        base_cmd_anon.extend([
             "--retries",
             "3",
             "--fragment-retries",
@@ -791,23 +802,32 @@ class YouTubeIngestionService:
             "--max-filesize",
             f"{self.settings.max_upload_size_mb}M",
         ])
-        temp_cookies_path: Path | None = None
-        cookies_src = self.settings.resolved_ytdlp_cookies_file
-        if cookies_src is not None:
-            temp_cookies_path = uploads_dir / f"{prefix}_cookies.txt"
-            shutil.copyfile(cookies_src, temp_cookies_path)
-            base_cmd.extend(["--cookies", str(temp_cookies_path)])
         proxy_val = self.settings.ytdlp_proxy.strip()
         if proxy_val:
-            base_cmd.extend(["--proxy", proxy_val])
+            base_cmd_anon.extend(["--proxy", proxy_val])
         js_runtime = self._resolve_js_runtime_arg()
         if js_runtime:
-            base_cmd.extend(["--js-runtimes", js_runtime])
+            base_cmd_anon.extend(["--js-runtimes", js_runtime])
         ffmpeg_resolved = shutil.which(self.settings.ffmpeg_path.strip()) or (
             self.settings.ffmpeg_path if Path(self.settings.ffmpeg_path).is_file() else None
         )
         if ffmpeg_resolved:
-            base_cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_resolved).resolve().parent)])
+            base_cmd_anon.extend(["--ffmpeg-location", str(Path(ffmpeg_resolved).resolve().parent)])
+
+        temp_cookies_path: Path | None = None
+        invalid_cookies_path = self.settings.invalid_ytdlp_cookies_file
+        cookies_src = self.settings.resolved_ytdlp_cookies_file
+        if invalid_cookies_path is not None and cookies_src is None:
+            logger.warning(
+                "Ignoring invalid/placeholder YouTube cookies file at %s (no valid Netscape YouTube/Google rows).",
+                invalid_cookies_path,
+            )
+        if cookies_src is not None:
+            temp_cookies_path = uploads_dir / f"{prefix}_cookies.txt"
+            shutil.copyfile(cookies_src, temp_cookies_path)
+            base_cmd = [*base_cmd_anon, "--cookies", str(temp_cookies_path)]
+        else:
+            base_cmd = list(base_cmd_anon)
 
         profiles = [
             (
@@ -831,6 +851,13 @@ class YouTubeIngestionService:
                 ],
             ),
         ]
+        if temp_cookies_path is not None:
+            profiles.append(
+                (
+                    "Configured cookies failed; retrying public stream without cookies...",
+                    [*base_cmd_anon, "--rm-cache-dir", "--concurrent-fragments", "4", "-f", primary_fmt, "-o", out_template, canonical_url],
+                )
+            )
 
         captured_lines: list[str] = []
         downloaded_path: Path | None = None
@@ -839,6 +866,8 @@ class YouTubeIngestionService:
             for attempt_idx, (status_msg, cmd) in enumerate(profiles):
                 if attempt_idx > 0:
                     for leftover in uploads_dir.glob(f"{prefix}*"):
+                        if temp_cookies_path is not None and leftover.resolve() == temp_cookies_path.resolve():
+                            continue
                         leftover.unlink(missing_ok=True)
                     captured_lines.clear()
 
@@ -910,7 +939,11 @@ class YouTubeIngestionService:
 
             if not succeeded or downloaded_path is None:
                 raise RuntimeError(
-                    self._format_ytdlp_error(captured_lines, cookies_configured=(temp_cookies_path is not None))
+                    self._format_ytdlp_error(
+                        captured_lines,
+                        cookies_configured=(temp_cookies_path is not None),
+                        invalid_cookies_path=invalid_cookies_path,
+                    )
                 )
 
             self._write_download_state(

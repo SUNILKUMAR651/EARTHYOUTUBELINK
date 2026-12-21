@@ -564,3 +564,87 @@ def test_youtube_ytdlp_cookies_proxy_and_ipv6_options(tmp_path: Path) -> None:
         assert list(s.upload_path.glob("*_cookies.txt")) == []
     finally:
         app.dependency_overrides.clear()
+
+
+def test_youtube_placeholder_cookies_ignored_and_retry_preserves_valid_cookies(tmp_path: Path) -> None:
+    """Ensure placeholder comment-only cookies are ignored and valid temp cookies survive fallback retries."""
+    fake_ytdlp = tmp_path / "yt-dlp.exe"
+    fake_ytdlp.write_text("stub", encoding="utf-8")
+
+    # 1. Placeholder comment-only cookies file must NOT be passed to yt-dlp
+    placeholder_file = tmp_path / "bad_cookies.txt"
+    placeholder_file.write_text("# Netscape HTTP Cookie File yahan paste karo\n", encoding="utf-8")
+    s_bad = _test_settings(tmp_path / "bad", enable_ytdlp_ingestion=True, ytdlp_path=str(fake_ytdlp), ytdlp_cookies_file=str(placeholder_file))
+    assert s_bad.resolved_ytdlp_cookies_file is None
+    assert s_bad.invalid_ytdlp_cookies_file == placeholder_file.resolve()
+
+    # 2. Valid cookies file must still EXIST on disk during attempt #2 after attempt #1 fails with HTTP 403
+    good_file = tmp_path / "good_cookies.txt"
+    good_file.write_text("# Netscape HTTP Cookie File\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t2147483647\tLOGIN_INFO\tabc123\n", encoding="utf-8")
+    s_good = _test_settings(tmp_path / "good", enable_ytdlp_ingestion=True, ytdlp_path=str(fake_ytdlp), ytdlp_cookies_file=str(good_file))
+    assert s_good.resolved_ytdlp_cookies_file == good_file.resolve()
+
+    app.dependency_overrides[get_settings] = lambda: s_good
+    client = TestClient(app)
+    try:
+        proj_id = "yt-phase42-cookies-retry"
+        proj = {
+            "id": proj_id,
+            "title": "Cookies Retry Lecture",
+            "subject": "Math",
+            "sourceType": "youtube",
+            "youtubeUrl": "https://youtu.be/aOF9EL_5slI?si=OiCP7F-FzzDiE_fH",
+            "youtubeVideoId": "aOF9EL_5slI",
+            "outputMode": "board-exact",
+            "quality": "fast-preview",
+            "preserveIntermediateSteps": True,
+            "flagLowConfidence": True,
+            "createdAt": "2026-12-21T11:00:00Z",
+            "status": "metadata_retrieved",
+        }
+        assert client.post("/api/v1/projects", json=proj).status_code == 200
+
+        seen_cookie_exists: list[bool] = []
+        real_popen = subprocess.Popen
+
+        class _Fail403:
+            def __init__(self) -> None:
+                self.stdout = iter(["ERROR: HTTP Error 403: Forbidden\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 1
+
+        class _OkProc:
+            def __init__(self, out_mp4: Path) -> None:
+                _make_board_lecture_mp4(out_mp4, seconds=2.0)
+                self.stdout = iter(["[download] 100.0% of 1.00MiB at 10.00MiB/s\n"])
+
+            def wait(self, timeout: int | None = None) -> int:
+                return 0
+
+        def _fake_popen(cmd, *args, **kwargs):
+            if cmd and str(cmd[0]) == str(fake_ytdlp):
+                c_path = Path(cmd[cmd.index("--cookies") + 1])
+                seen_cookie_exists.append(c_path.is_file())
+                if len(seen_cookie_exists) == 1:
+                    return _Fail403()
+                out_mp4 = Path(cmd[cmd.index("-o") + 1].replace(".%(ext)s", ".mp4"))
+                return _OkProc(out_mp4)
+            return real_popen(cmd, *args, **kwargs)
+
+        with patch("subprocess.Popen", side_effect=_fake_popen):
+            r = client.post(
+                f"/api/v1/youtube/projects/{proj_id}/ingest-youtube",
+                json={"auto_extract_frames": False, "auto_run_ocr": False, "auto_generate_pdf": False},
+            )
+            assert r.status_code == 202, r.text
+            for _ in range(120):
+                st = client.get(f"/api/v1/youtube/projects/{proj_id}/status").json()
+                if st.get("youtube_download_status") in {"completed", "failed"}:
+                    break
+                time.sleep(0.2)
+
+        assert seen_cookie_exists == [True, True]
+        assert list(s_good.upload_path.glob("*_cookies.txt")) == []
+    finally:
+        app.dependency_overrides.clear()

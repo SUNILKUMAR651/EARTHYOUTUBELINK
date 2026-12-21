@@ -196,8 +196,7 @@ class Settings(BaseSettings):
         path = raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve()
         return path if path.is_dir() else None
 
-    @property
-    def resolved_ytdlp_cookies_file(self) -> Path | None:
+    def _ytdlp_cookies_candidates(self) -> list[Path]:
         candidates: list[Path] = []
         raw = self.ytdlp_cookies_file.strip()
         if raw:
@@ -205,8 +204,42 @@ class Settings(BaseSettings):
             candidates.append(raw_path.resolve() if raw_path.is_absolute() else (BACKEND_ROOT / raw_path).resolve())
         candidates.append((self.upload_path.parent / "youtube_cookies.txt").resolve())
         candidates.append((self.output_path / "youtube_cookies.txt").resolve())
-        for path in candidates:
-            if path.is_file() and path.stat().st_size > 0:
+        return candidates
+
+    @staticmethod
+    def _is_valid_netscape_cookies_file(path: Path) -> bool:
+        try:
+            if not path.is_file() or path.stat().st_size == 0:
+                return False
+            content = path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            return False
+        for raw_line in content.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            elif line.startswith("#"):
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 7:
+                domain = parts[0].lower()
+                if "youtube." in domain or "youtu.be" in domain or "google." in domain:
+                    return True
+        return False
+
+    @property
+    def resolved_ytdlp_cookies_file(self) -> Path | None:
+        for path in self._ytdlp_cookies_candidates():
+            if self._is_valid_netscape_cookies_file(path):
+                return path
+        return None
+
+    @property
+    def invalid_ytdlp_cookies_file(self) -> Path | None:
+        for path in self._ytdlp_cookies_candidates():
+            if path.is_file() and path.stat().st_size > 0 and not self._is_valid_netscape_cookies_file(path):
                 return path
         return None
 
