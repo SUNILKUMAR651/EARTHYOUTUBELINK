@@ -171,16 +171,31 @@ class NotesStorageService:
             notes.model_dump(mode="json"),
         )
 
+    @staticmethod
+    def _read_json_unlocked(target: Path) -> dict | None:
+        for attempt in range(2):
+            try:
+                return json.loads(target.read_text(encoding="utf-8"))
+            except PermissionError:
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
+                return None
+            except Exception:
+                return None
+        return None
+
     def load_reconstruction(self, video_id: str) -> ReconstructedNotesResponse | None:
         p = self.reconstruction_path(video_id)
         if not p.is_file():
             return None
-        with _NOTES_JSON_LOCK:
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                return ReconstructedNotesResponse.model_validate(raw)
-            except Exception:
-                return None
+        raw = self._read_json_unlocked(p)
+        if raw is None:
+            return None
+        try:
+            return ReconstructedNotesResponse.model_validate(raw)
+        except Exception:
+            return None
 
     def save_reconstruction_status(self, status_obj: ReconstructionJobStatusResponse) -> None:
         payload = status_obj.model_dump(mode="json")
@@ -207,12 +222,13 @@ class NotesStorageService:
         p = self.reconstruction_status_path(video_id)
         if not p.is_file():
             return None
-        with _NOTES_JSON_LOCK:
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                return ReconstructionJobStatusResponse.model_validate(raw)
-            except Exception:
-                return None
+        raw = self._read_json_unlocked(p)
+        if raw is None:
+            return None
+        try:
+            return ReconstructionJobStatusResponse.model_validate(raw)
+        except Exception:
+            return None
 
     def save_pdf_status(self, status_obj: PDFJobStatusResponse) -> None:
         payload = status_obj.model_dump(mode="json")
@@ -239,23 +255,25 @@ class NotesStorageService:
         p = self.pdf_status_path(video_id)
         if not p.is_file():
             return None
-        with _NOTES_JSON_LOCK:
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                return PDFJobStatusResponse.model_validate(raw)
-            except Exception:
-                return None
+        raw = self._read_json_unlocked(p)
+        if raw is None:
+            return None
+        try:
+            return PDFJobStatusResponse.model_validate(raw)
+        except Exception:
+            return None
 
     def load_pdf_history(self, video_id: str) -> list[PDFHistoryItemSchema]:
         p = self.pdf_history_path(video_id)
         if not p.is_file():
             return []
-        with _NOTES_JSON_LOCK:
-            try:
-                raw = json.loads(p.read_text(encoding="utf-8"))
-                return [PDFHistoryItemSchema.model_validate(item) for item in raw.get("items", [])]
-            except Exception:
-                return []
+        raw = self._read_json_unlocked(p)
+        if raw is None:
+            return []
+        try:
+            return [PDFHistoryItemSchema.model_validate(item) for item in raw.get("items", [])]
+        except Exception:
+            return []
 
     def append_pdf_history(self, item: PDFHistoryItemSchema) -> list[PDFHistoryItemSchema]:
         existing = self.load_pdf_history(item.video_id)

@@ -116,7 +116,7 @@ class OCRStorageService:
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="Invalid processed image path.",
             )
-        ok = cv2.imwrite(str(out_path), image, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        ok = cv2.imwrite(str(out_path), image, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if not ok or not out_path.is_file():
             raise RuntimeError(f"Failed to persist processed board image for '{safe_fid}'.")
         return out_path
@@ -133,7 +133,7 @@ class OCRStorageService:
         out_path = (folder / f"{safe_fid}.png").resolve()
         if rdir.resolve() not in out_path.parents:
             raise HTTPException(status_code=400, detail="Invalid image path.")
-        ok = cv2.imwrite(str(out_path), image, [cv2.IMWRITE_PNG_COMPRESSION, 6])
+        ok = cv2.imwrite(str(out_path), image, [cv2.IMWRITE_PNG_COMPRESSION, 3])
         if not ok or not out_path.is_file():
             raise RuntimeError(f"Failed to save {subdir} image for '{safe_fid}'.")
         return out_path
@@ -225,12 +225,18 @@ class OCRStorageService:
         target = self.status_path(video_id)
         if not target.exists():
             return None
-        with _OCR_JSON_LOCK:
+        for attempt in range(2):
             try:
                 raw = json.loads(target.read_text(encoding="utf-8"))
                 return OCRJobStatusResponse.model_validate(raw)
+            except PermissionError:
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
+                return None
             except Exception:
                 return None
+        return None
 
     def save_results(
         self,

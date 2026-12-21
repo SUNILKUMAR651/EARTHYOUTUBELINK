@@ -243,6 +243,9 @@ export function ProjectCard({
   );
   const [pdfStatusNotice, setPdfStatusNotice] = useState<string | null>(null);
   const pendingDownloadModeRef = useRef<OutputMode | null>(null);
+  const extractionPollInFlightRef = useRef(false);
+  const ocrPollInFlightRef = useRef(false);
+  const pdfPollInFlightRef = useRef(false);
   const [notesModalOpen, setNotesModalOpen] = useState(false);
   const [notesModalTab, setNotesModalTab] = useState<"notes" | "coverage" | "pdf">("notes");
   const [confirmReprocessOcrOpen, setConfirmReprocessOcrOpen] = useState(false);
@@ -960,6 +963,8 @@ export function ProjectCard({
   const syncExtractionStatus = useCallback(
     async (silent = false) => {
       if (!project.backendVideoId) return;
+      if (silent && extractionPollInFlightRef.current) return;
+      extractionPollInFlightRef.current = true;
       if (!silent) {
         setActionError(null);
         setLoadingAction("extract-status");
@@ -997,6 +1002,7 @@ export function ProjectCard({
           );
         }
       } finally {
+        extractionPollInFlightRef.current = false;
         if (!silent) {
           setLoadingAction(null);
         }
@@ -1064,13 +1070,15 @@ export function ProjectCard({
     if (!project.backendVideoId || !isExtractionRunning) return;
     const timer = setInterval(() => {
       void syncExtractionStatus(true);
-    }, 900);
+    }, 2500);
     return () => clearInterval(timer);
   }, [project.backendVideoId, isExtractionRunning, syncExtractionStatus]);
 
   const syncOcrStatus = useCallback(
     async (silent = false) => {
       if (!project.backendVideoId) return;
+      if (silent && ocrPollInFlightRef.current) return;
+      ocrPollInFlightRef.current = true;
       if (!silent) {
         setActionError(null);
         setLoadingAction("ocr-status");
@@ -1110,6 +1118,7 @@ export function ProjectCard({
           );
         }
       } finally {
+        ocrPollInFlightRef.current = false;
         if (!silent) {
           setLoadingAction(null);
         }
@@ -1184,7 +1193,7 @@ export function ProjectCard({
     if (!project.backendVideoId || !isOcrRunning) return;
     const timer = setInterval(() => {
       void syncOcrStatus(true);
-    }, 900);
+    }, 2500);
     return () => clearInterval(timer);
   }, [project.backendVideoId, isOcrRunning, syncOcrStatus]);
 
@@ -1210,6 +1219,8 @@ export function ProjectCard({
   const syncPdfStatus = useCallback(
     async (silent = false) => {
       if (!project.backendVideoId) return;
+      if (silent && pdfPollInFlightRef.current) return;
+      pdfPollInFlightRef.current = true;
       if (!silent) {
         setActionError(null);
         setLoadingAction("pdf-status");
@@ -1245,6 +1256,7 @@ export function ProjectCard({
           );
         }
       } finally {
+        pdfPollInFlightRef.current = false;
         if (!silent) {
           setLoadingAction(null);
         }
@@ -1302,7 +1314,7 @@ export function ProjectCard({
     if (!project.backendVideoId || !isPdfRunning) return;
     const timer = setInterval(() => {
       void syncPdfStatus(true);
-    }, 900);
+    }, 2500);
     return () => clearInterval(timer);
   }, [project.backendVideoId, isPdfRunning, syncPdfStatus]);
 

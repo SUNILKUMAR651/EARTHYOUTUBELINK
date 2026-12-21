@@ -1343,7 +1343,7 @@ class BoardReconstructionService:
                 if comp is not None and comp.image_bgr.size > 0 and comp.image_bgr.shape[0] >= 24 and comp.image_bgr.shape[1] >= 24:
                     try:
                         out_clean = self.notes_storage.clean_board_path(safe_vid, frame_id, create=True)
-                        cv2.imwrite(str(out_clean), comp.image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 94])
+                        cv2.imwrite(str(out_clean), comp.image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
                     except Exception:
                         pass
                 return comp
@@ -1402,13 +1402,13 @@ class BoardReconstructionService:
                 has_uncertain_hindi = any(detect_uncertain_hindi_tokens(ln) for ln in anchor_lines)
                 need_printed_pass = bool(
                     len(anchor_lines) < 2
-                    or anchor_frame.ocr_confidence < 84.0
+                    or anchor_frame.ocr_confidence < 78.0
                     or anchor_frame.review_required
                     or anchor_frame.math_review_required
                     or expected_span_incomplete
                     or has_misread_frac_token
                     or minority_units
-                    or (has_uncertain_hindi and anchor_frame.ocr_confidence < 90.0)
+                    or (has_uncertain_hindi and anchor_frame.ocr_confidence < 84.0)
                 )
 
                 high_conf_ref = anchor_frame.model_copy(
@@ -1970,7 +1970,7 @@ class BoardReconstructionService:
                             continue
                         try:
                             out_clean = self.notes_storage.clean_board_path(safe_vid, rep_fid, create=True)
-                            cv2.imwrite(str(out_clean), canvas_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 94])
+                            cv2.imwrite(str(out_clean), canvas_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
                         except Exception:
                             pass
                         milestone_frames.append(rep_frame)

@@ -38,6 +38,8 @@ _ACTIVE_FUTURES: dict[str, dict] = {}
 _RECON_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="boardverse-recon")
 _PDF_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="boardverse-pdf")
 _EXECUTOR = _RECON_EXECUTOR
+_VERSION_CACHE_LOCK = threading.Lock()
+_VERSION_CACHE: dict[str, tuple[tuple, tuple[str, str, str] | None]] = {}
 
 
 def _prune_stale_futures_locked() -> None:
@@ -109,15 +111,73 @@ class NotesJobService:
             self.notes_storage.save_pdf_status(st)
         return st
 
-    def _current_live_content_version(self, video_id: str) -> str | None:
-        ocr_summary, ocr_results = self.ocr_storage.load_results(video_id)
-        frame_summary, frame_list = self.frame_storage.load_manifest(video_id)
-        if not ocr_summary or not ocr_results or not frame_summary or not frame_list:
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+            return (st.st_size, int(st.st_mtime_ns))
+        except OSError:
             return None
-        ext_run = ocr_summary.extraction_run_id or frame_summary.extraction_run_id
-        return self.notes_storage.compute_source_content_version(
-            video_id, ext_run, ocr_summary.ocr_run_id
+
+    def _resolve_live_version_info(self, video_id: str) -> tuple[str, str, str] | None:
+        """
+        Resolve (extraction_run_id, ocr_run_id, source_content_version) without loading
+        or Pydantic-validating full results.json / manifest.json on every poll.
+        """
+        safe_vid = validate_video_id(video_id)
+        ocr_run = self.ocr_storage.get_latest_completed_run_id(safe_vid)
+        ext_run_hint = self.frame_storage.get_latest_completed_run_id(safe_vid)
+        if not ocr_run or not ext_run_hint:
+            return None
+
+        results_file = self.settings.ocr_path / safe_vid / ocr_run / "results.json"
+        manifest_file = self.settings.frames_path / safe_vid / ext_run_hint / "manifest.json"
+        ocr_dir = self.settings.ocr_path / safe_vid
+        sig_key = (
+            ocr_run,
+            ext_run_hint,
+            self.settings.notes_reconstruction_version,
+            self._file_sig(results_file),
+            self._file_sig(manifest_file),
+            self._file_sig(ocr_dir / "manual_corrections.json"),
+            self._file_sig(ocr_dir / "review_overrides.json"),
+            self._file_sig(ocr_dir / "manual_regions.json"),
+            self._file_sig(ocr_dir / "video_board_region.json"),
+            self._file_sig(self.notes_storage.notes_edits_path(safe_vid)),
         )
+        with _VERSION_CACHE_LOCK:
+            cached = _VERSION_CACHE.get(safe_vid)
+            if cached is not None and cached[0] == sig_key:
+                return cached[1]
+
+        info: tuple[str, str, str] | None = None
+        if sig_key[3] is not None and sig_key[4] is not None:
+            try:
+                raw_ocr = json.loads(results_file.read_text(encoding="utf-8"))
+                raw_frame = json.loads(manifest_file.read_text(encoding="utf-8"))
+                ocr_summary_raw = raw_ocr.get("summary") or {}
+                frame_summary_raw = raw_frame.get("summary") or {}
+                if raw_ocr.get("results") and raw_frame.get("frames"):
+                    ext_run = (
+                        ocr_summary_raw.get("extraction_run_id")
+                        or frame_summary_raw.get("extraction_run_id")
+                        or ext_run_hint
+                    )
+                    resolved_ocr_run = ocr_summary_raw.get("ocr_run_id") or ocr_run
+                    live_ver = self.notes_storage.compute_source_content_version(
+                        safe_vid, ext_run, resolved_ocr_run
+                    )
+                    info = (ext_run, resolved_ocr_run, live_ver)
+            except Exception:
+                info = None
+
+        with _VERSION_CACHE_LOCK:
+            _VERSION_CACHE[safe_vid] = (sig_key, info)
+        return info
+
+    def _current_live_content_version(self, video_id: str) -> str | None:
+        info = self._resolve_live_version_info(video_id)
+        return info[2] if info else None
 
     def _validate_prerequisites(self, video_id: str) -> tuple[str, str]:
         safe_vid = validate_video_id(video_id)
@@ -127,15 +187,13 @@ class NotesJobService:
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Video content and OCR results are required before PDF generation.",
             )
-        frame_summary, frame_list = self.frame_storage.load_manifest(safe_vid)
-        ocr_summary, ocr_results = self.ocr_storage.load_results(safe_vid)
-        if not frame_summary or not frame_list or not ocr_summary or not ocr_results:
+        info = self._resolve_live_version_info(safe_vid)
+        if not info:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Video content and OCR results are required before PDF generation.",
             )
-        ext_run = ocr_summary.extraction_run_id or frame_summary.extraction_run_id
-        return ext_run, ocr_summary.ocr_run_id
+        return info[0], info[1]
 
     def resolve_project_to_video(self, project_id: str) -> str:
         store_file = self.settings.output_path / "projects_store.json"
@@ -535,8 +593,13 @@ class NotesJobService:
                 detail="Video content and OCR results are required before PDF download.",
             )
 
-        ext_run, ocr_run = self._validate_prerequisites(safe_vid)
-        live_ver = self.notes_storage.compute_source_content_version(safe_vid, ext_run, ocr_run)
+        info = self._resolve_live_version_info(safe_vid)
+        if not info:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF download.",
+            )
+        _, _, live_ver = info
         self._recover_if_interrupted_pdf(safe_vid)
         pdf_key = f"pdf:{safe_vid}:{live_ver}:{req.output_mode.value}"
 
@@ -632,8 +695,13 @@ class NotesJobService:
                 detail="Video content and OCR results are required before PDF generation.",
             )
 
-        ext_run, ocr_run = self._validate_prerequisites(safe_vid)
-        live_ver = self.notes_storage.compute_source_content_version(safe_vid, ext_run, ocr_run)
+        info = self._resolve_live_version_info(safe_vid)
+        if not info:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+        _, _, live_ver = info
 
         # Duplicate concurrent job guard across video + content_version + output_mode
         self._recover_if_interrupted_pdf(safe_vid)
@@ -748,9 +816,21 @@ class NotesJobService:
                 _update(NotesJobStageEnum.PROCESSING_EQUATIONS, 45.0, "Reusing existing up-to-date board reconstruction.")
             else:
                 _update(NotesJobStageEnum.RECONSTRUCTING_BOARD, 25.0, "Reconstructing chronological lecture board states...")
+                last_cb_ts = [time.monotonic()]
+
+                def _recon_progress(done: int, total: int, msg: str) -> None:
+                    now_m = time.monotonic()
+                    if done < total and (now_m - last_cb_ts[0]) < 2.5:
+                        return
+                    last_cb_ts[0] = now_m
+                    frac = done / float(max(1, total))
+                    pct = round(25.0 + frac * 40.0, 1)
+                    _update(NotesJobStageEnum.RECONSTRUCTING_BOARD, min(65.0, pct), msg)
+
                 notes = self.reconstruction_service.reconstruct(
                     video_id=video_id,
                     project_id=req.project_id,
+                    progress_callback=_recon_progress,
                     cancel_check=cancel_event.is_set,
                 )
                 notes = self.apply_saved_editor_state(video_id, notes)
@@ -847,6 +927,9 @@ class NotesJobService:
     def get_pdf_status(self, video_id: str) -> PDFJobStatusResponse:
         safe_vid = validate_video_id(video_id)
         st = self._recover_if_interrupted_pdf(safe_vid)
+        if st and st.status in _ACTIVE_STAGES:
+            return st
+
         live_ver = self._current_live_content_version(safe_vid)
         history = self.notes_storage.load_pdf_history(safe_vid)
 
@@ -863,9 +946,6 @@ class NotesJobService:
                 )
                 latest_valid = item
                 break
-
-        if st and st.status in _ACTIVE_STAGES:
-            return st
 
         if latest_valid:
             is_stale = latest_valid.is_outdated

@@ -43,11 +43,11 @@ class FrameSamplingService:
         if custom_sample_fps is not None:
             base_fps = min(effective_source_fps, float(custom_sample_fps))
             if duration_seconds > 2400.0:
-                base_fps = min(base_fps, 0.25)
+                base_fps = min(base_fps, 0.15)
             elif duration_seconds > 900.0:
-                base_fps = min(base_fps, 0.33)
+                base_fps = min(base_fps, 0.22)
             elif duration_seconds > 180.0:
-                base_fps = min(base_fps, 0.50)
+                base_fps = min(base_fps, 0.35)
             burst_fps = min(effective_source_fps, max(base_fps * 1.8, base_fps + 2.0))
             burst_window = 0.9
             burst_cooldown = 1.6
@@ -80,11 +80,11 @@ class FrameSamplingService:
         else:
             target = self.settings.frame_balanced_sample_fps
             if duration_seconds > 2400.0:
-                target = min(target, 0.35)
+                target = min(target, 0.22)
             elif duration_seconds > 900.0:
-                target = min(target, 0.50)
+                target = min(target, 0.32)
             elif duration_seconds > 180.0:
-                target = min(target, 0.85)
+                target = min(target, 0.55)
             base_fps = min(effective_source_fps, target)
             burst_fps = min(effective_source_fps, max(target * 2.0, 4.0))
             burst_window = 0.9

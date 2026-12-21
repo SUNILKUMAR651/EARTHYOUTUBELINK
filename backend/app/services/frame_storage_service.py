@@ -197,12 +197,18 @@ class FrameStorageService:
         target = self.status_path(video_id)
         if not target.exists():
             return None
-        with _JSON_IO_LOCK:
+        for attempt in range(2):
             try:
                 raw = json.loads(target.read_text(encoding="utf-8"))
                 return ExtractionJobStatusResponse.model_validate(raw)
+            except PermissionError:
+                if attempt == 0:
+                    time.sleep(0.02)
+                    continue
+                return None
             except Exception:
                 return None
+        return None
 
     def save_manifest(
         self,
@@ -260,6 +266,28 @@ class FrameStorageService:
         summary = ExtractionSummarySchema.model_validate(raw["summary"])
         frames = [ExtractedFrameMetadata.model_validate(item) for item in raw.get("frames", [])]
         return summary, frames
+
+    def resolve_frame_file_path(
+        self,
+        video_id: str,
+        run_id: str,
+        frame_id: str,
+        image_format: str = "png",
+        kind: str = "original",
+    ) -> tuple[Path, str]:
+        """Fast path resolver that avoids reloading/validating the full manifest.json per frame."""
+        safe_fid = self.validate_frame_id(frame_id)
+        run_path = self.run_dir(video_id, run_id, create=False)
+        if kind == "thumbnail":
+            img_path = (run_path / "thumbnails" / f"{safe_fid}.jpg").resolve()
+            media_type = "image/jpeg"
+        else:
+            ext = "jpg" if (image_format or "png").lower() in {"jpg", "jpeg"} else "png"
+            img_path = (run_path / "originals" / f"{safe_fid}.{ext}").resolve()
+            media_type = "image/jpeg" if ext == "jpg" else "image/png"
+        if run_path.resolve() not in img_path.parents or not img_path.is_file():
+            return self.resolve_frame_image_path(video_id, frame_id, kind=kind, run_id=run_id)
+        return img_path, media_type
 
     def resolve_frame_image_path(
         self, video_id: str, frame_id: str, kind: str = "original", run_id: str | None = None

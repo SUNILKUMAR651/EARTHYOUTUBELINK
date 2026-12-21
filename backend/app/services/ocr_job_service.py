@@ -388,11 +388,12 @@ class OCRJobService:
         )
 
         try:
-            img_path, _ = self.frame_storage.resolve_frame_image_path(
+            img_path, _ = self.frame_storage.resolve_frame_file_path(
                 video_id=video_id,
-                frame_id=frame_meta.frame_id,
-                kind="original",
                 run_id=extraction_run_id,
+                frame_id=frame_meta.frame_id,
+                image_format=frame_meta.image_format,
+                kind="original",
             )
             frame_bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
             if frame_bgr is None or frame_bgr.size == 0:
@@ -400,11 +401,12 @@ class OCRJobService:
 
             if prev_bgr is None and prev_frame_meta is not None:
                 try:
-                    prev_img_path, _ = self.frame_storage.resolve_frame_image_path(
+                    prev_img_path, _ = self.frame_storage.resolve_frame_file_path(
                         video_id=video_id,
-                        frame_id=prev_frame_meta.frame_id,
-                        kind="original",
                         run_id=extraction_run_id,
+                        frame_id=prev_frame_meta.frame_id,
+                        image_format=prev_frame_meta.image_format,
+                        kind="original",
                     )
                     prev_bgr = cv2.imread(str(prev_img_path), cv2.IMREAD_COLOR)
                 except Exception:
@@ -751,8 +753,12 @@ class OCRJobService:
                             prev_res = prev_by_fid[frame_meta.frame_id]
                             if prev_res.processing_status != FrameOCRStatusEnum.FAILED:
                                 try:
-                                    img_path, _ = self.frame_storage.resolve_frame_image_path(
-                                        video_id, frame_meta.frame_id, "original", extraction_run_id
+                                    img_path, _ = self.frame_storage.resolve_frame_file_path(
+                                        video_id=video_id,
+                                        run_id=extraction_run_id,
+                                        frame_id=frame_meta.frame_id,
+                                        image_format=frame_meta.image_format,
+                                        kind="original",
                                     )
                                     sig = self._compute_input_signature(
                                         img_path,

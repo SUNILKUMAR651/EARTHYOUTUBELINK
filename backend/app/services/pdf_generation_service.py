@@ -249,9 +249,14 @@ class PDFGenerationService:
                                 if (x2 - x1) >= rgb.width * 0.25 and (y2 - y1) >= rgb.height * 0.25:
                                     rgb = rgb.crop((x1, y1, x2, y2))
                             rgb = self._trim_static_bottom_toolbar(rgb)
+                            if rgb.width > 1080:
+                                rgb = rgb.resize(
+                                    (1080, max(1, int(round(rgb.height * 1080 / rgb.width)))),
+                                    Image.Resampling.LANCZOS,
+                                )
                             rgb = _sanitize_rgb(rgb)
                             buf = io.BytesIO()
-                            rgb.save(buf, format="JPEG", quality=93, optimize=True)
+                            rgb.save(buf, format="JPEG", quality=84, optimize=False)
                             return buf.getvalue(), rgb.width, rgb.height, "Board Snapshot"
                     except Exception:
                         return None
@@ -296,8 +301,13 @@ class PDFGenerationService:
                 p = self.ocr_storage.resolve_processed_image_path(video_id, blk.source_frame_id, ocr_run_id)
                 with Image.open(p) as im:
                     rgb = _sanitize_rgb(im.convert("RGB"))
+                    if rgb.width > 1080:
+                        rgb = rgb.resize(
+                            (1080, max(1, int(round(rgb.height * 1080 / rgb.width)))),
+                            Image.Resampling.LANCZOS,
+                        )
                     buf = io.BytesIO()
-                    rgb.save(buf, format="JPEG", quality=93, optimize=True)
+                    rgb.save(buf, format="JPEG", quality=84, optimize=False)
                     return buf.getvalue(), rgb.width, rgb.height, "Board View"
             except Exception:
                 pass
