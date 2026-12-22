@@ -239,7 +239,7 @@ export function ProjectCard({
   const [ocrInitialFilter, setOcrInitialFilter] = useState<OCRResultFilter>("all");
   const [pdfJob, setPdfJob] = useState<PDFJobStatusResponse | null>(null);
   const [selectedPdfMode, setSelectedPdfMode] = useState<OutputMode>(
-    project.outputMode ?? "hybrid"
+    project.outputMode ?? "board-exact"
   );
   const [pdfStatusNotice, setPdfStatusNotice] = useState<string | null>(null);
   const pendingDownloadModeRef = useRef<OutputMode | null>(null);

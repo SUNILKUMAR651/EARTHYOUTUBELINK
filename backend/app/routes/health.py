@@ -51,5 +51,7 @@ def health_check(settings: Settings = Depends(get_settings)) -> dict:
         "pdf_available": True,
         "devanagari_shaping": True,
         "youtube_api_key_configured": bool(settings.youtube_api_key.strip()),
+        "vision_ai_configured": settings.vision_provider_configured is not None,
+        "vision_ai_provider": settings.vision_provider_configured,
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }

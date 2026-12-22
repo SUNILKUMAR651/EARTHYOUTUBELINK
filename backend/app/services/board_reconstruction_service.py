@@ -24,6 +24,7 @@ from app.schemas.notes_schema import (
     ReconstructionSummarySchema,
 )
 from app.schemas.ocr_schema import (
+    BoardRegionSchema,
     FrameOCRResult,
     FrameOCRStatusEnum,
 )
@@ -1183,6 +1184,359 @@ class BoardReconstructionService:
 
         return sections
 
+    def build_fast_visual_notes(
+        self,
+        video_id: str,
+        project_id: str | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> ReconstructedNotesResponse:
+        """
+        Ultra-fast visual slide-book builder for Original Snapshot ("Board Slides & Solutions") mode.
+        Scans lightweight thumbnails to detect EVERY distinct question/topic slide (even when OCR misses
+        a question number or a teacher stands on the side), then picks the single cleanest, fullest
+        solved board frame per slide using center-occlusion + handwritten ink density.
+        """
+        safe_vid = validate_video_id(video_id)
+        started = time.monotonic()
+        meta_path = resolve_safe_upload_path(self.settings.upload_path, f"{safe_vid}.meta.json")
+        if not meta_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+
+        ext_run = self.frame_storage.get_latest_completed_run_id(safe_vid)
+        ocr_run = self.ocr_storage.get_latest_completed_run_id(safe_vid)
+        if not ext_run or not ocr_run:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+
+        manifest_path = self.frame_storage.run_dir(safe_vid, ext_run, create=False) / "manifest.json"
+        results_path = self.ocr_storage.run_dir(safe_vid, ocr_run, create=False) / "results.json"
+        if not manifest_path.is_file() or not results_path.is_file():
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+
+        # Lightweight plain JSON load (avoids slow Pydantic validation of huge bounding-box arrays)
+        raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        raw_results = json.loads(results_path.read_text(encoding="utf-8"))
+        frame_items = raw_manifest.get("frames") or []
+        ocr_items = raw_results.get("results") or []
+        if not frame_items or not ocr_items:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+
+        project_ctx = self._load_project_context(safe_vid, project_id_hint=project_id)
+        ocr_sum_raw = raw_results.get("summary") or {}
+        frame_sum_raw = raw_manifest.get("summary") or {}
+        effective_project_id = (
+            project_ctx["project_id"]
+            or ocr_sum_raw.get("project_id")
+            or frame_sum_raw.get("project_id")
+        )
+        extraction_run_id = ocr_sum_raw.get("extraction_run_id") or frame_sum_raw.get("extraction_run_id") or ext_run
+        content_version = self.notes_storage.compute_source_content_version(
+            safe_vid, extraction_run_id, ocr_run
+        )
+
+        ordered = sorted(
+            ocr_items,
+            key=lambda r: (int(r.get("sequence_number", 0)), float(r.get("timestamp_seconds", 0.0))),
+        )
+        run_path = self.frame_storage.run_dir(safe_vid, extraction_run_id, create=False)
+        thumbs_dir = run_path / "thumbnails"
+        origs_dir = run_path / "originals"
+
+        # Fast visual scan across thumbnails (cap <= 450 evenly-spaced samples + first/last for huge runs)
+        scan_step = max(1, len(ordered) // 450)
+        scan_items = ordered[::scan_step]
+        if ordered[-1]["frame_id"] != scan_items[-1]["frame_id"]:
+            scan_items.append(ordered[-1])
+
+        def _thumb_sig(r_dict: dict) -> dict | None:
+            fid = str(r_dict.get("frame_id") or "")
+            tp = thumbs_dir / f"{fid}.jpg"
+            img_path = tp if tp.is_file() else (origs_dir / f"{fid}.png")
+            if not img_path.is_file():
+                img_path = origs_dir / f"{fid}.jpg"
+            if not img_path.is_file():
+                return None
+            bgr = cv2.imread(str(img_path), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                return None
+            h0, w0 = bgr.shape[:2]
+            bd = (r_dict.get("board_detection") or {}).get("board_region")
+            if isinstance(bd, dict) and bd.get("norm_width", 1.0) > 0.25 and bd.get("norm_height", 1.0) > 0.25:
+                y0 = max(0, min(h0 - 8, int(round(float(bd.get("norm_y", 0.0)) * h0))))
+                y1 = max(y0 + 8, min(h0, int(round((float(bd.get("norm_y", 0.0)) + float(bd.get("norm_height", 1.0))) * h0))))
+                x0 = max(0, min(w0 - 8, int(round(float(bd.get("norm_x", 0.0)) * w0))))
+                x1 = max(x0 + 8, min(w0, int(round((float(bd.get("norm_x", 0.0)) + float(bd.get("norm_width", 1.0))) * w0))))
+                bgr = bgr[y0:y1, x0:x1]
+            small = cv2.resize(bgr, (240, 135), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            yc = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            skin = (
+                (yc[:, :, 1] >= 133)
+                & (yc[:, :, 1] <= 178)
+                & (yc[:, :, 2] >= 77)
+                & (yc[:, :, 2] <= 130)
+            ).astype(np.uint8) * 255
+            skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8)) > 0
+            skin_ratio = float(np.count_nonzero(skin)) / float(skin.size)
+
+            # Skip near-blank transition frames during grouping
+            mid_roi = gray[18:118, 24:210]
+            mid_med = float(np.median(mid_roi))
+            mid_ink = float(np.count_nonzero(np.abs(mid_roi.astype(np.int16) - mid_med) > 22)) / float(mid_roi.size)
+            if mid_ink < 0.0045 and float(np.std(mid_roi)) < 9.5:
+                return None
+
+            is_dark = float(np.median(gray)) < 120.0
+            roi_g = gray[12:125, 58:200]
+            roi_s = skin[12:125, 58:200]
+            center_skin = float(np.count_nonzero(roi_s)) / float(max(1, roi_s.size))
+            if not is_dark:
+                solid_fg = cv2.morphologyEx((roi_g < 95).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((9, 9), dtype=np.uint8)) > 0
+                center_occ = float(np.count_nonzero(solid_fg | roi_s)) / float(max(1, roi_g.size))
+            else:
+                center_occ = center_skin
+
+            k_ink = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            op = cv2.MORPH_TOPHAT if is_dark else cv2.MORPH_BLACKHAT
+            # Mask out entire teacher torso/shirt (not just face skin!) so shirt logos never count as handwriting ink
+            if not is_dark:
+                teacher_dark = cv2.morphologyEx((gray < 105).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((9, 9), dtype=np.uint8)) > 0
+                person_ignore = cv2.dilate((skin | teacher_dark).astype(np.uint8) * 255, np.ones((11, 11), dtype=np.uint8)) > 0
+            else:
+                person_ignore = cv2.dilate(skin.astype(np.uint8) * 255, np.ones((11, 11), dtype=np.uint8)) > 0
+            ink_map = (cv2.morphologyEx(gray, op, k_ink) > 30) & (~person_ignore)
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+            color_ink = (hsv[:, :, 1] > 55) & (~person_ignore) if not is_dark else np.zeros_like(ink_map)
+            ink_score = float(np.count_nonzero(ink_map | color_ink)) / float(gray.size)
+            # Track handwritten solution ink specifically in the working area (left 46% width), free of teacher torso
+            sol_mask = (ink_map | color_ink)[:, :112]
+            sol_ink = float(np.count_nonzero(sol_mask)) / float(max(1, sol_mask.size))
+
+            # Blurred ink/text edge map strictly on right printed-question zone (free of left handwriting/teacher)
+            edge_map = cv2.GaussianBlur(ink_map.astype(np.float32), (5, 5), 0)
+            right_edge = edge_map[10:125, 110:228]
+
+            # Right-side printed text hash helps separate Q1 vs Q2 vs Q3... cleanly
+            txt_raw = str(r_dict.get("validated_text") or r_dict.get("raw_text") or "")
+            q_m = re.search(r"(?:^|\n)\s*(?:Q(?:uestion)?\.?\s*)?(\d{1,3})\s*[.)]\s+\S", txt_raw)
+            q_num = q_m.group(1) if q_m else None
+            if q_num and not (1 <= int(q_num) <= 200):
+                q_num = None
+            return {
+                "is_dark": is_dark,
+                "skin_ratio": skin_ratio,
+                "center_skin": center_skin,
+                "center_occ": center_occ,
+                "ink_score": ink_score,
+                "sol_ink": sol_ink,
+                "edge_map": edge_map,
+                "right_edge": right_edge,
+                "skin": skin,
+                "q_num": q_num,
+                "txt_raw": txt_raw,
+            }
+
+        def _same_sig(a: dict, b: dict) -> bool:
+            if a["is_dark"] != b["is_dark"]:
+                return False
+            # Correlate ONLY text/stroke edge maps (NOT blank white background pixels!)
+            ea, eb = a["right_edge"], b["right_edge"]
+            if float(np.std(ea)) < 0.02 or float(np.std(eb)) < 0.02:
+                ea, eb = a["edge_map"], b["edge_map"]
+            sa, sb = float(np.std(ea)), float(np.std(eb))
+            if sa < 0.02 or sb < 0.02:
+                return False
+            va = (ea - float(np.mean(ea))).ravel()
+            vb = (eb - float(np.mean(eb))).ravel()
+            denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+            if denom <= 1e-6:
+                return False
+            corr = float(np.dot(va, vb) / denom)
+            if corr >= 0.62:
+                return True
+            if corr >= 0.45 and a["q_num"] and b["q_num"] and a["q_num"] == b["q_num"]:
+                return True
+            return False
+
+        def _sig_rank(sig: dict, ts: float) -> tuple:
+            # Prefer unobstructed center question box, then FULLEST teacher-free handwritten solution, then latest moment!
+            if sig["center_skin"] >= 0.025 or sig["center_occ"] >= 0.18:
+                occ_bucket = 0
+            else:
+                occ_bucket = 1
+            return (
+                occ_bucket,
+                round(sig["sol_ink"], 3),
+                round(sig["ink_score"], 3),
+                ts,
+            )
+
+        groups: list[dict] = []
+        for r_dict in scan_items:
+            if cancel_check and cancel_check():
+                raise InterruptedError("Visual PDF generation cancelled by user.")
+            sig = _thumb_sig(r_dict)
+            if sig is None:
+                continue
+            ts = float(r_dict.get("timestamp_seconds", 0.0))
+            rank = _sig_rank(sig, ts)
+            matched_g = None
+            # Keep strictly chronological (last 2 groups only) so slides never jump across chapters!
+            for cand_g in reversed(groups[-2:]):
+                if _same_sig(cand_g["anchor_sig"], sig):
+                    matched_g = cand_g
+                    break
+            if matched_g is not None:
+                matched_g["fids"].append(r_dict["frame_id"])
+                matched_g["end_ts"] = ts
+                matched_g["end_fts"] = str(r_dict.get("formatted_timestamp") or "")
+                if rank > matched_g["best_rank"]:
+                    matched_g["best_r"] = r_dict
+                    matched_g["best_sig"] = sig
+                    matched_g["best_rank"] = rank
+                if sig["q_num"] and not matched_g["q_num"]:
+                    matched_g["q_num"] = sig["q_num"]
+                # Refresh anchor to cleanest frame so future frames compare against unobstructed printed text
+                if sig["center_occ"] < matched_g["anchor_sig"]["center_occ"]:
+                    matched_g["anchor_sig"] = sig
+            else:
+                groups.append(
+                    {
+                        "anchor_sig": sig,
+                        "best_sig": sig,
+                        "best_r": r_dict,
+                        "best_rank": rank,
+                        "fids": [r_dict["frame_id"]],
+                        "end_ts": ts,
+                        "end_fts": str(r_dict.get("formatted_timestamp") or ""),
+                        "q_num": sig["q_num"],
+                    }
+                )
+
+        # Also consolidate consecutive groups sharing the same reliable question number
+        # (survives teacher standing across the middle of the slide mid-explanation)
+        merged_groups: list[dict] = []
+        for g in groups:
+            if merged_groups:
+                prev_g = merged_groups[-1]
+                same_q = bool(
+                    g["q_num"]
+                    and prev_g["q_num"]
+                    and g["q_num"] == prev_g["q_num"]
+                )
+                if same_q:
+                    prev_g["fids"].extend(g["fids"])
+                    prev_g["end_ts"] = g["end_ts"]
+                    prev_g["end_fts"] = g["end_fts"]
+                    if g["best_rank"] > prev_g["best_rank"]:
+                        prev_g["best_r"] = g["best_r"]
+                        prev_g["best_sig"] = g["best_sig"]
+                        prev_g["best_rank"] = g["best_rank"]
+                    continue
+            merged_groups.append(g)
+
+        # Drop single-frame fleeting flashes (<2 samples when >6 groups exist)
+        kept_groups = [
+            g for g in merged_groups
+            if len(g["fids"]) >= 2 or len(merged_groups) <= 6
+        ]
+        if not kept_groups:
+            kept_groups = merged_groups
+
+        blocks: list[ReconstructedBoardBlockSchema] = []
+        for idx_g, grp in enumerate(kept_groups):
+            best_r = grp["best_r"]
+            fid = str(best_r["frame_id"])
+            bd_raw = best_r.get("board_detection") or {}
+            br_raw = bd_raw.get("board_region")
+            br_obj = BoardRegionSchema.model_validate(br_raw) if isinstance(br_raw, dict) else None
+            txt_raw = str(best_r.get("validated_text") or best_r.get("raw_text") or "")
+            q_num = grp["q_num"]
+            label_txt = f"{q_num}. " if q_num else ""
+            if q_num:
+                qm_ln = re.search(rf"(?:^|\n)\s*((?:Q(?:uestion)?\.?\s*)?{re.escape(q_num)}\s*[.)][^\n]*)", txt_raw)
+                if qm_ln:
+                    label_txt = qm_ln.group(1).strip()
+            blocks.append(
+                ReconstructedBoardBlockSchema(
+                    block_id=f"vis_{idx_g + 1:04d}_{uuid4().hex[:6]}",
+                    project_id=effective_project_id,
+                    video_id=safe_vid,
+                    source_type=project_ctx["source_type"],
+                    sequence_number=idx_g + 1,
+                    block_type=NoteBlockTypeEnum.QUESTION if q_num else NoteBlockTypeEnum.BOARD_SNAPSHOT,
+                    state_change_type=BoardStateChangeTypeEnum.INITIAL_BOARD,
+                    content_provenance=ContentProvenanceEnum.BOARD_IMAGE_FALLBACK,
+                    source_frame_id=fid,
+                    related_frame_ids=grp["fids"],
+                    timestamp_seconds=float(best_r.get("timestamp_seconds", 0.0)),
+                    formatted_timestamp=str(best_r.get("formatted_timestamp") or ""),
+                    end_timestamp_seconds=grp["end_ts"],
+                    end_formatted_timestamp=grp["end_fts"],
+                    board_region=br_obj,
+                    surface_type=str(bd_raw.get("surface_type") or "whiteboard"),
+                    text_content=label_txt,
+                    image_ref_type="original_frame",
+                    image_url=str(best_r.get("original_image_url") or ""),
+                    fallback_image_url=str(best_r.get("original_image_url") or ""),
+                    ocr_confidence=float(best_r.get("ocr_confidence") or 0.0),
+                    review_status="approved",
+                    erasure_preserved=True,
+                    math_detected=bool(best_r.get("math_detected")),
+                    reconstruction_version=self.settings.notes_reconstruction_version,
+                )
+            )
+
+        duration = round(time.monotonic() - started, 3)
+        summary = ReconstructionSummarySchema(
+            project_id=effective_project_id,
+            video_id=safe_vid,
+            source_type=project_ctx["source_type"],
+            extraction_run_id=extraction_run_id,
+            ocr_run_id=ocr_run,
+            source_content_version=content_version,
+            reconstruction_version=self.settings.notes_reconstruction_version,
+            total_input_frames=len(ordered),
+            deduplicated_frames=max(0, len(ordered) - len(blocks)),
+            total_blocks=len(blocks),
+            manual_correction_blocks=0,
+            math_equation_blocks=sum(1 for b in blocks if b.math_detected),
+            diagram_snapshot_blocks=len(blocks),
+            erasure_preserved_blocks=len(blocks),
+            occlusion_recovered_blocks=0,
+            review_required_blocks=0,
+            unresolved_blocks=0,
+            average_confidence=round(
+                sum(b.ocr_confidence for b in blocks) / float(max(1, len(blocks))), 2
+            ),
+            duration_seconds=duration,
+            generated_at=datetime.now(timezone.utc),
+        )
+        return ReconstructedNotesResponse(
+            video_id=safe_vid,
+            project_id=effective_project_id,
+            project_title=project_ctx["project_title"],
+            subject=project_ctx["subject"],
+            source_type=project_ctx["source_type"],
+            source_attribution=project_ctx["source_attribution"],
+            summary=summary,
+            blocks=blocks,
+            total_blocks=len(blocks),
+            review_required_blocks=0,
+            is_outdated=False,
+        )
+
     def reconstruct(
         self,
         video_id: str,
@@ -1340,10 +1694,30 @@ class BoardReconstructionService:
                     section_context=sec_composite_ctx,
                 )
                 clean_comps[frame_id] = comp
+                save_img = None
+                orig_crop = _crop_loader(tgt_dict)
                 if comp is not None and comp.image_bgr.size > 0 and comp.image_bgr.shape[0] >= 24 and comp.image_bgr.shape[1] >= 24:
+                    use_comp = not comp.needs_review
+                    if use_comp and orig_crop is not None and orig_crop.shape[:2] == comp.image_bgr.shape[:2]:
+                        # Reject destructive composites that punched holes through printed/handwritten text strokes
+                        o_gray = cv2.cvtColor(orig_crop, cv2.COLOR_BGR2GRAY)
+                        c_gray = cv2.cvtColor(comp.image_bgr, cv2.COLOR_BGR2GRAY)
+                        is_d = float(np.median(o_gray)) < 120.0
+                        k_ink = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+                        op_m = cv2.MORPH_TOPHAT if is_d else cv2.MORPH_BLACKHAT
+                        o_ink = int(np.count_nonzero(cv2.morphologyEx(o_gray, op_m, k_ink) > 36))
+                        c_ink = int(np.count_nonzero(cv2.morphologyEx(c_gray, op_m, k_ink) > 36))
+                        if o_ink > 200 and c_ink < int(o_ink * 0.90):
+                            use_comp = False
+                        elif len(comp.donor_frame_ids) == 0 and comp.foreground_ratio > 0.15:
+                            use_comp = False
+                    save_img = comp.image_bgr if use_comp else orig_crop
+                elif orig_crop is not None and orig_crop.size > 0:
+                    save_img = orig_crop
+                if save_img is not None and save_img.size > 0 and save_img.shape[0] >= 24 and save_img.shape[1] >= 24:
                     try:
                         out_clean = self.notes_storage.clean_board_path(safe_vid, frame_id, create=True)
-                        cv2.imwrite(str(out_clean), comp.image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 86])
+                        cv2.imwrite(str(out_clean), save_img, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
                     except Exception:
                         pass
                 return comp
@@ -1402,13 +1776,9 @@ class BoardReconstructionService:
                 has_uncertain_hindi = any(detect_uncertain_hindi_tokens(ln) for ln in anchor_lines)
                 need_printed_pass = bool(
                     len(anchor_lines) < 2
-                    or anchor_frame.ocr_confidence < 78.0
-                    or anchor_frame.review_required
-                    or anchor_frame.math_review_required
-                    or expected_span_incomplete
-                    or has_misread_frac_token
-                    or minority_units
-                    or (has_uncertain_hindi and anchor_frame.ocr_confidence < 84.0)
+                    or anchor_frame.ocr_confidence < 68.0
+                    or (has_misread_frac_token and anchor_frame.ocr_confidence < 75.0)
+                    or (bool(minority_units) and anchor_frame.ocr_confidence < 75.0)
                 )
 
                 high_conf_ref = anchor_frame.model_copy(
@@ -1441,14 +1811,7 @@ class BoardReconstructionService:
                         best_comp is not None
                         and best_comp.image_bgr.size > 0
                         and best_visual_frame.frame_id != sec_frames[0].frame_id
-                        and (
-                            bool(valid_printed)
-                            or len(anchor_lines) < 2
-                            or anchor_frame.ocr_confidence < 82.0
-                            or expected_span_incomplete
-                            or has_misread_frac_token
-                            or bool(minority_units)
-                        )
+                        and len(anchor_lines) < 2
                     ):
                         checked_best_printed = True
                         raw_best = self.composite_service.extract_printed_board_lines(best_comp.image_bgr)
@@ -1480,7 +1843,7 @@ class BoardReconstructionService:
                         if best_visual_frame.frame_id != sec_frames[0].frame_id and best_visual_frame not in cand_neighbors:
                             cand_neighbors.append(best_visual_frame)
 
-                        max_nb = 4 if opt_letters_found else 2
+                        max_nb = 1
                         empty_nb_streak = 0
                         for nf in cand_neighbors[:max_nb]:
                             if checked_best_printed and nf.frame_id == best_visual_frame.frame_id:

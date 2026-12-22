@@ -79,27 +79,27 @@ export interface OutputModeOption {
 export const OUTPUT_MODE_OPTIONS: OutputModeOption[] = [
   {
     id: "board-exact",
-    title: "Board Exact",
-    badge: "Structured Notes",
+    title: "Exact Q&A Text PDF",
+    badge: "Recommended · Text Only",
     summary:
-      "Reconstructs clean chronological text, equations, and diagrams while preserving intermediate steps and erasures.",
-    bestFor: "Math, physics, and clean printable study sheets",
+      "Exact Hindi & English questions, 2-column options, and step-by-step teacher board solutions in clean text format — no pictures.",
+    bestFor: "Maths, science & printable study books (uses Vision AI when configured)",
   },
   {
     id: "original-snapshot",
-    title: "Original Snapshot",
-    badge: "Visual Frames",
+    title: "Board Slides & Solutions",
+    badge: "Visual Slide Book",
     summary:
-      "Captures key whiteboard states in exact writing order so you keep authentic instructor sketches and diagrams.",
-    bestFor: "Complex drawings, charts, and visual proofs",
+      "Clean, large full-width lecture slides (2 per A4 page) showing every question with the teacher's handwritten solution — zero OCR clutter.",
+    bestFor: "Fast visual revision PDFs straight from the board",
   },
   {
     id: "hybrid",
-    title: "Hybrid",
-    badge: "Recommended",
+    title: "Hybrid Study Notes",
+    badge: "Text + Board Proof",
     summary:
-      "Pairs original board snapshots with reconstructed structured notes and confidence flags for easy verification.",
-    bestFor: "Complete lecture revision with full source traceability",
+      "Pairs exact Hindi/English questions and text solutions with a board snapshot beneath each question for visual verification.",
+    bestFor: "Complete revision with both clean text and source proof",
   },
 ];
 
@@ -135,7 +135,7 @@ export const DEFAULT_WORKSPACE_SETTINGS: WorkspaceSettings = {
   workspaceName: "Personal Study Studio",
   userName: "Learner",
   userRole: "ML & Engineering Learner",
-  defaultOutputMode: "hybrid",
+  defaultOutputMode: "board-exact",
   defaultQuality: "balanced",
   confidenceThreshold: 80,
   preserveIntermediateSteps: true,

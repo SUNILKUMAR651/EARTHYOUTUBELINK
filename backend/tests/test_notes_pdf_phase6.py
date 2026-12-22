@@ -68,6 +68,8 @@ def _make_settings(tmp_path: Path) -> Settings:
         notes_storage_path=str(tmp_path / "outputs" / "notes"),
         fonts_cache_path=str(tmp_path / "assets" / "fonts"),
         notes_min_free_disk_mb=1,
+        gemini_api_key="",
+        openai_api_key="",
     )
 
 

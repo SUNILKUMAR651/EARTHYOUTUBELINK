@@ -260,7 +260,7 @@ export function NewProjectForm({
       } catch {
         if (signal.aborted) return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 2500));
     }
 
     if (!ocrReady || signal.aborted) return;
@@ -294,7 +294,7 @@ export function NewProjectForm({
       } catch {
         if (signal.aborted) return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 2500));
     }
   };
 
@@ -345,7 +345,7 @@ export function NewProjectForm({
       } catch {
         if (signal.aborted) return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 900));
+      await new Promise((resolve) => setTimeout(resolve, 2500));
     }
     if (extractedOk && !signal.aborted) {
       await pollAutoOcrAndPdf(draftId, videoId, signal);
@@ -567,7 +567,7 @@ export function NewProjectForm({
       } catch {
         if (signal.aborted) return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 1200));
+      await new Promise((resolve) => setTimeout(resolve, 2500));
     }
   };
 

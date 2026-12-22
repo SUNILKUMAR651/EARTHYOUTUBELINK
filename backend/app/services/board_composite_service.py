@@ -677,24 +677,20 @@ class BoardCompositeService:
         )
 
         if not ctx_ready:
-            step = max(1, len(ordered) // 14)
+            step = max(1, len(ordered) // 7)
             sample_items = list(ordered[::step])
-            local_offsets = [-8, -4, -2, 0, 2, 4, 8] if len(ordered) > 20 else list(range(-6, 7, 2))
             extra_tails = [ordered[0], ordered[-1]]
-            for off in local_offsets:
+            for off in (-2, 2):
                 p_idx = target_pos + off
                 if 0 <= p_idx < len(ordered):
                     extra_tails.append(ordered[p_idx])
-            if len(ordered) >= 4:
-                extra_tails.extend([ordered[-2], ordered[-3]])
             seen_sids = {it.get("frame_id") for it in sample_items}
             for ex in extra_tails:
                 if ex.get("frame_id") not in seen_sids:
                     sample_items.append(ex)
                     seen_sids.add(ex.get("frame_id"))
-            if len(sample_items) > 22:
-                # Keep tails/locals + evenly spaced backbone up to 22 samples
-                sample_items = sample_items[:14] + extra_tails[:8]
+            if len(sample_items) > 10:
+                sample_items = sample_items[:7] + extra_tails[:3]
 
             samples: list[tuple[dict, np.ndarray]] = []
             seen_loaded: set[str] = set()
@@ -743,17 +739,27 @@ class BoardCompositeService:
             clean_stack = np.stack(clean_only, axis=0)
             board_bg = np.percentile(clean_stack, 50 if is_dark else 65, axis=0).astype(np.uint8)
 
-            # Build or align clean teacher-free empty board canvas
+            # Build or align clean teacher-free empty board canvas ONLY if polarity and color match this section
+            sec_bg_med = np.median(_for_mask(board_bg).reshape(-1, 3), axis=0).astype(np.float32)
+            use_video_empty = False
             if video_empty_bg is not None and video_empty_bg.size > 0:
-                empty_bg = (
+                v_cand = (
                     cv2.resize(video_empty_bg, (w, h), interpolation=cv2.INTER_AREA)
                     if video_empty_bg.shape[:2] != (h, w)
                     else video_empty_bg.copy()
                 )
-            else:
+                v_med = np.median(_for_mask(v_cand).reshape(-1, 3), axis=0).astype(np.float32)
+                if (float(np.mean(v_med)) < 120.0) == is_dark and float(np.mean(np.abs(v_med - sec_bg_med))) <= 42.0:
+                    empty_bg = v_cand
+                    use_video_empty = True
+            if not use_video_empty:
                 empty_bg = self.estimate_empty_board_canvas([im for _, im in samples])
                 if empty_bg is None:
                     empty_bg = board_bg.copy()
+                else:
+                    e_med = np.median(_for_mask(empty_bg).reshape(-1, 3), axis=0).astype(np.float32)
+                    if (float(np.mean(e_med)) < 120.0) != is_dark or float(np.mean(np.abs(e_med - sec_bg_med))) > 42.0:
+                        empty_bg = board_bg.copy()
 
             # Neutralize any static corner PiP / teacher webcam overlay box first
             pip_mask, pip_overlaps_text = self.detect_pip_overlay_mask(target_bgr, [im for _, im in samples])
@@ -849,6 +855,24 @@ class BoardCompositeService:
         working_target = self.neutralize_pip_overlay(target_bgr, pip_mask) if has_pip else target_bgr
         work_tgt_s = _for_mask(working_target)
 
+        # Slide/title-card mismatch guard: never wipe a blue title slide or distinct graphic against another slide's background
+        tgt_bg_med = np.median(
+            np.concatenate([work_tgt_s[:8, :, :].reshape(-1, 3), work_tgt_s[-8:, :, :].reshape(-1, 3)], axis=0),
+            axis=0,
+        ).astype(np.float32)
+        sec_border_med = np.median(
+            np.concatenate([work_bg_s[:8, :, :].reshape(-1, 3), work_bg_s[-8:, :, :].reshape(-1, 3)], axis=0),
+            axis=0,
+        ).astype(np.float32)
+        if float(np.mean(np.abs(tgt_bg_med - sec_border_med))) > 48.0:
+            return CompositeRecoveryResult(
+                image_bgr=working_target,
+                foreground_ratio=0.0,
+                unrecovered_ratio=0.0,
+                needs_review=False,
+                donor_frame_ids=[],
+            )
+
         target_mask_s = self.detect_person_mask(work_tgt_s, work_bg_s, work_empty_s, ignore_mask=pip_s)
         if np.count_nonzero(pip_s) > 0:
             target_mask_s[pip_s > 0] = 0
@@ -880,8 +904,24 @@ class BoardCompositeService:
             key=lambda d: (abs(int(d[0].get("sequence_number", 0)) - target_seq), round(float(d[4]), 2)),
         )
         donor_s_stack = np.stack([d[5] > 0 for d in sorted_donors], axis=0) if sorted_donors else np.zeros((0, mh, mw), dtype=bool)
+        donor_img_s_list = [_for_mask(d[1]) for d in sorted_donors]
+        tgt_unocc_s = (target_mask_s == 0)
+        work_tgt_s_i16 = work_tgt_s.astype(np.int16)
         sx_f = mw / float(max(1, w))
         sy_f = mh / float(max(1, h))
+
+        # Precompute which donors actually depict the SAME slide outside occlusion (prevents Q2 ghost text on Q1)
+        donor_same_slide = [True] * len(sorted_donors)
+        min_ref_px = int(mw * mh * 0.12)
+        for d_i, dim_s in enumerate(donor_img_s_list):
+            ref_ok = tgt_unocc_s & (~donor_s_stack[d_i])
+            ref_n = int(np.count_nonzero(ref_ok))
+            if ref_n < min_ref_px:
+                continue
+            diff_ref = np.max(np.abs(work_tgt_s_i16[ref_ok] - dim_s.astype(np.int16)[ref_ok]), axis=1)
+            mismatch_ratio = float(np.count_nonzero(diff_ref > 36)) / float(ref_n)
+            if mismatch_ratio > 0.055:
+                donor_same_slide[d_i] = False
 
         num_lbl, labels, _, _ = cv2.connectedComponentsWithStats(target_mask, connectivity=8)
         dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15))
@@ -901,6 +941,8 @@ class BoardCompositeService:
             best_donor = None
             best_score = None
             for d_i in range(len(sorted_donors)):
+                if not donor_same_slide[d_i]:
+                    continue
                 if float(overlaps_s_vec[d_i]) >= 0.08:
                     continue
                 it, im, dmask, _, _, _ = sorted_donors[d_i]
@@ -960,6 +1002,8 @@ class BoardCompositeService:
                             cand_d_idxs = np.where(dm_counts_s <= int(pad_s_area * 0.04) + 1)[0]
                             tile_donor = None
                             for d_i in cand_d_idxs:
+                                if not donor_same_slide[int(d_i)]:
+                                    continue
                                 it, im, dmask, _, _, _ = sorted_donors[int(d_i)]
                                 dm_pad = dmask[t_pad_y0:t_pad_y1, t_pad_x0:t_pad_x1]
                                 if int(np.count_nonzero(dm_pad > 0)) > int(dm_pad.size * 0.01):
@@ -987,6 +1031,19 @@ class BoardCompositeService:
                         0,
                         255,
                     ).astype(np.uint8)
+
+        # Anti-destruction guard: never replace a colorful title card / slide graphics with empty background
+        ef_ratio_total = float(np.count_nonzero(empty_filled_mask)) / float(max(1, h * w))
+        if ef_ratio_total > 0.25 and len(used_donors) == 0:
+            orig_ef_std = float(np.mean(np.std(working_target[empty_filled_mask].astype(np.float32), axis=0)))
+            if orig_ef_std > 28.0:
+                return CompositeRecoveryResult(
+                    image_bgr=working_target,
+                    foreground_ratio=round(fg_ratio, 4),
+                    unrecovered_ratio=0.0,
+                    needs_review=True,
+                    donor_frame_ids=[],
+                )
 
         # Only flag needs_review if empty_bg-filled pixels actually sit right next to truncated external writing
         truncated_writing = False

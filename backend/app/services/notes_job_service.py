@@ -31,6 +31,7 @@ from app.services.frame_storage_service import FrameStorageService
 from app.services.notes_storage_service import NotesStorageService
 from app.services.ocr_storage_service import OCRStorageService
 from app.services.pdf_generation_service import PDFGenerationService
+from app.services.vision_notes_service import VisionNotesService
 from app.utils.file_utils import resolve_safe_upload_path, validate_video_id
 
 _JOB_LOCK = threading.RLock()
@@ -810,10 +811,64 @@ class NotesJobService:
             notes = None
             reused_rec = False
             existing_rec = self.notes_storage.load_reconstruction(video_id)
-            if existing_rec and existing_rec.summary.source_content_version == live_ver:
+            vision_provider = self.settings.vision_provider_configured
+            wants_vision_qa = bool(
+                vision_provider
+                and req.output_mode in {OutputModeEnum.BOARD_EXACT, OutputModeEnum.HYBRID}
+            )
+            existing_is_vision = bool(
+                existing_rec and any(b.block_id.startswith("vqa_") for b in existing_rec.blocks)
+            )
+            if (
+                existing_rec
+                and existing_rec.summary.source_content_version == live_ver
+                and (not wants_vision_qa or existing_is_vision)
+            ):
                 notes = existing_rec
                 reused_rec = True
                 _update(NotesJobStageEnum.PROCESSING_EQUATIONS, 45.0, "Reusing existing up-to-date board reconstruction.")
+            elif req.output_mode == OutputModeEnum.ORIGINAL_SNAPSHOT:
+                _update(NotesJobStageEnum.RECONSTRUCTING_BOARD, 35.0, "Selecting cleanest solved board slides per question...")
+                notes = self.reconstruction_service.build_fast_visual_notes(
+                    video_id=video_id,
+                    project_id=req.project_id,
+                    cancel_check=cancel_event.is_set,
+                )
+            elif wants_vision_qa:
+                _update(
+                    NotesJobStageEnum.RECONSTRUCTING_BOARD,
+                    25.0,
+                    f"Transcribing exact Hindi/English questions & board solutions with {vision_provider} Vision AI...",
+                )
+                last_cb_ts = [time.monotonic()]
+
+                def _vision_progress(done: int, total: int, msg: str) -> None:
+                    now_m = time.monotonic()
+                    if done < total and (now_m - last_cb_ts[0]) < 1.5:
+                        return
+                    last_cb_ts[0] = now_m
+                    frac = done / float(max(1, total))
+                    pct = round(25.0 + frac * 42.0, 1)
+                    _update(NotesJobStageEnum.RECONSTRUCTING_BOARD, min(67.0, pct), msg)
+
+                notes = VisionNotesService(self.settings).build_vision_notes(
+                    video_id=video_id,
+                    project_id=req.project_id,
+                    progress_callback=_vision_progress,
+                    cancel_check=cancel_event.is_set,
+                )
+                if notes.total_blocks == 0:
+                    _update(
+                        NotesJobStageEnum.RECONSTRUCTING_BOARD,
+                        45.0,
+                        "Vision AI found no readable slide text; falling back to local board reconstruction...",
+                    )
+                    notes = self.reconstruction_service.reconstruct(
+                        video_id=video_id,
+                        project_id=req.project_id,
+                        cancel_check=cancel_event.is_set,
+                    )
+                notes = self.apply_saved_editor_state(video_id, notes)
             else:
                 _update(NotesJobStageEnum.RECONSTRUCTING_BOARD, 25.0, "Reconstructing chronological lecture board states...")
                 last_cb_ts = [time.monotonic()]

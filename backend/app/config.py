@@ -81,9 +81,18 @@ class Settings(BaseSettings):
     notes_storage_path: str = "outputs/notes"
     fonts_cache_path: str = "assets/fonts"
     notes_max_concurrent_jobs: int = 1
-    notes_default_pdf_mode: str = "hybrid"
+    notes_default_pdf_mode: str = "board-exact"
     notes_min_free_disk_mb: int = 256
-    notes_reconstruction_version: str = "8.3"
+    notes_reconstruction_version: str = "8.5"
+
+    # Optional Vision AI Transcription (Exact Hindi + English Questions & Handwritten Board Solutions)
+    gemini_api_key: str = ""
+    gemini_vision_model: str = "gemini-3.5-flash-lite"
+    openai_api_key: str = ""
+    openai_vision_model: str = "gpt-4o-mini"
+    openai_base_url: str = "https://api.openai.com/v1"
+    vision_max_workers: int = 4
+    vision_request_timeout_seconds: float = 45.0
 
     # Phase 9: Database, Authentication, Security & Resource Limits
     database_url: str = ""
@@ -120,6 +129,14 @@ class Settings(BaseSettings):
         env_file_encoding="utf-8",
         extra="ignore",
     )
+
+    @property
+    def vision_provider_configured(self) -> str | None:
+        if self.gemini_api_key.strip():
+            return "gemini"
+        if self.openai_api_key.strip():
+            return "openai"
+        return None
 
     @property
     def allowed_origins_list(self) -> list[str]:

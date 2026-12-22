@@ -40,20 +40,34 @@ _NIRMALA_TTC_CANDIDATES = [
 _SYMBOL_FONT_CANDIDATES = [
     Path(r"C:\Windows\Fonts\seguisym.ttf"),
     Path(r"C:\Windows\Fonts\cambria.ttc"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
 ]
 _FALLBACK_REGULAR_CANDIDATES = [
     Path(r"C:\Windows\Fonts\mangal.ttf"),
     Path(r"C:\Windows\Fonts\segoeui.ttf"),
     Path(r"C:\Windows\Fonts\arial.ttf"),
     Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"),
     Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+]
+_FALLBACK_BOLD_CANDIDATES = [
+    Path("/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf"),
+    Path("/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf"),
+    Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"),
 ]
 
 _MODE_LABELS = {
-    OutputModeEnum.BOARD_EXACT: "Board Exact Notes",
-    OutputModeEnum.ORIGINAL_SNAPSHOT: "Original Board Snapshots",
-    OutputModeEnum.HYBRID: "Hybrid Lecture Notes",
+    OutputModeEnum.BOARD_EXACT: "Exact Questions & Text Solutions",
+    OutputModeEnum.ORIGINAL_SNAPSHOT: "Board Slides & Solutions",
+    OutputModeEnum.HYBRID: "Hybrid Study Notes",
 }
+
+_CLOCK_ONLY_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2})?$")
+_EXAM_BADGE_RE = re.compile(
+    r"^[I|l!1/\[\(\s]*(?:RRB|ALP|NTPC|SSC|CGL|CHSL|MTS|CPO|JE|CBT|GROUP\s*D|CDS|NDA|UPSC|JEE|NEET)\b[^\n]{0,40}(?:Shift[- ]?\d+|20\d{2}|\d{2}/\d{2}/20\d{2})\)?\s*$",
+    re.IGNORECASE,
+)
 
 _STUDENT_BLOCK_LABELS = {
     NoteBlockTypeEnum.HEADING: "Section",
@@ -159,17 +173,106 @@ class PDFGenerationService:
                     reg_ttf = cand
                     break
 
+        if not bold_ttf.is_file():
+            for bcand in _FALLBACK_BOLD_CANDIDATES:
+                if bcand.is_file():
+                    bold_ttf = bcand
+                    break
+
         if not reg_ttf.is_file():
             raise RuntimeError(
                 "No suitable local Unicode/Devanagari TrueType font found on system for PDF generation."
             )
 
         for sym_cand in _SYMBOL_FONT_CANDIDATES:
-            if sym_cand.is_file() and sym_cand.suffix.lower() == ".ttf":
+            if sym_cand.is_file() and sym_cand.suffix.lower() == ".ttf" and sym_cand != reg_ttf:
                 sym_ttf = sym_cand
                 break
 
         return reg_ttf, (bold_ttf if bold_ttf.is_file() else None), sym_ttf
+
+    @staticmethod
+    def _format_clean_title(raw_title: str) -> str:
+        """Convert raw filenames or YouTube ID-suffixed titles into crisp student-friendly titles."""
+        t = re.sub(r"\.(?:mp4|mkv|webm|mov|avi)$", "", (raw_title or "").strip(), flags=re.IGNORECASE)
+        t = re.sub(r"[_-][A-Za-z0-9_-]{11}$", "", t)
+        t = t.replace("_", " ")
+        t = re.sub(r"\s+", " ", t).strip()
+        return t or "Lecture Notes"
+
+    @staticmethod
+    def _fit_single_line(pdf: _BoardVerseFPDF, text: str, max_width_mm: float) -> str:
+        """Strictly trim text to fit inside banner width so text never clips or overflows."""
+        if not text:
+            return ""
+        if pdf.get_string_width(text) <= max_width_mm:
+            return text
+        ellipsis = "…"
+        lo, hi = 0, len(text)
+        best = ellipsis
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            cand = text[:mid].rstrip() + ellipsis
+            if pdf.get_string_width(cand) <= max_width_mm:
+                best = cand
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        return best
+
+    @staticmethod
+    def _is_near_blank_board(img_bytes: bytes) -> bool:
+        """Detect wiped-white transition frames and empty corner-bracket frames with near-zero board writing."""
+        try:
+            gray = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+            if gray is None or gray.size == 0:
+                return True
+            h, w = gray.shape[:2]
+            if h < 40 or w < 40:
+                return True
+            # Inspect interior canvas (avoid outer corner frame brackets & top-right clock)
+            y0, y1 = int(h * 0.14), int(h * 0.86)
+            x0, x1 = int(w * 0.10), int(w * 0.86)
+            roi = gray[y0:y1, x0:x1]
+            if roi.size == 0:
+                return True
+            roi_med = float(np.median(roi))
+            ink_ratio = float(np.count_nonzero(np.abs(roi.astype(np.int16) - roi_med) > 22)) / float(roi.size)
+            roi_std = float(np.std(roi))
+            return ink_ratio < 0.0045 and roi_std < 9.5
+        except Exception:
+            return False
+
+    @classmethod
+    def _filter_noisy_ocr_for_pdf(
+        cls,
+        text: str,
+        block: ReconstructedBoardBlockSchema,
+        has_image: bool,
+    ) -> str:
+        """Strip obvious OCR scraps (clock timestamps, exam shift badges, lone bullets) without ever touching manual edits."""
+        if not text:
+            return ""
+        if block.content_provenance == ContentProvenanceEnum.MANUAL_CORRECTION or block.manual_correction_status == "corrected":
+            return text
+        kept: list[str] = []
+        for raw_ln in text.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            if _CLOCK_ONLY_RE.match(ln):
+                continue
+            if _EXAM_BADGE_RE.match(ln):
+                continue
+            alnum_count = sum(1 for ch in ln if ch.isalnum() or ("\u0900" <= ch <= "\u097F"))
+            if alnum_count < 2:
+                continue
+            if ln in {"• AA", "AA"}:
+                continue
+            if has_image and block.ocr_confidence < 72.0 and alnum_count < 18 and not re.search(r"[=+\-×÷/^%]", ln):
+                continue
+            kept.append(ln)
+        return "\n".join(kept).strip()
 
     @staticmethod
     def _trim_static_bottom_toolbar(rgb: Image.Image) -> Image.Image:
@@ -227,13 +330,14 @@ class PDFGenerationService:
             return rgb
 
         def _read_original_cropped() -> tuple[bytes, int, int, str] | None:
-            try:
-                clean_p = self.notes_storage.clean_board_path(video_id, blk.source_frame_id)
-                if clean_p.is_file() and clean_p.stat().st_size > 0:
-                    with Image.open(clean_p) as im:
-                        return clean_p.read_bytes(), im.width, im.height, "Board Snapshot"
-            except Exception:
-                pass
+            if not blk.block_id.startswith("vis_"):
+                try:
+                    clean_p = self.notes_storage.clean_board_path(video_id, blk.source_frame_id)
+                    if clean_p.is_file() and clean_p.stat().st_size > 0:
+                        with Image.open(clean_p) as im:
+                            return clean_p.read_bytes(), im.width, im.height, "Board Snapshot"
+                except Exception:
+                    pass
             for ext in ("png", "jpg"):
                 orig = (rdir_frame / "originals" / f"{blk.source_frame_id}.{ext}").resolve()
                 if rdir_frame.resolve() in orig.parents and orig.is_file():
@@ -344,6 +448,111 @@ class PDFGenerationService:
             return changed_px < 12 and mean_diff < 2.5
         except Exception:
             return False
+
+    @staticmethod
+    def _compute_slide_signature(img_bytes: bytes) -> dict | None:
+        """Compute lightweight visual signature (center teacher occlusion, ink density, edge text map) for best-slide selection."""
+        try:
+            bgr = cv2.imdecode(np.frombuffer(img_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if bgr is None or bgr.size == 0:
+                return None
+            small = cv2.resize(bgr, (240, 135), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            yc = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
+            skin = (
+                (yc[:, :, 1] >= 133)
+                & (yc[:, :, 1] <= 178)
+                & (yc[:, :, 2] >= 77)
+                & (yc[:, :, 2] <= 130)
+            ).astype(np.uint8) * 255
+            skin = cv2.morphologyEx(skin, cv2.MORPH_OPEN, np.ones((3, 3), dtype=np.uint8)) > 0
+            skin_ratio = float(np.count_nonzero(skin)) / float(skin.size)
+
+            # Central question/content occlusion penalty (dark solid blobs + skin inside middle 24%..82% width)
+            roi_gray = gray[12:125, 58:200]
+            roi_skin = skin[12:125, 58:200]
+            is_dark_bg = float(np.median(gray)) < 120.0
+            center_skin = float(np.count_nonzero(roi_skin)) / float(max(1, roi_skin.size))
+            if not is_dark_bg:
+                solid_fg = cv2.morphologyEx((roi_gray < 95).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((9, 9), dtype=np.uint8)) > 0
+                center_occ = float(np.count_nonzero(solid_fg | roi_skin)) / float(max(1, roi_gray.size))
+            else:
+                center_occ = center_skin
+
+            # Ink / handwritten solution density (mask out full teacher torso/shirt so logos never count as ink!)
+            k_ink = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            op = cv2.MORPH_TOPHAT if is_dark_bg else cv2.MORPH_BLACKHAT
+            if not is_dark_bg:
+                teacher_dark = cv2.morphologyEx((gray < 105).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((9, 9), dtype=np.uint8)) > 0
+                person_ignore = cv2.dilate((skin | teacher_dark).astype(np.uint8) * 255, np.ones((11, 11), dtype=np.uint8)) > 0
+            else:
+                person_ignore = cv2.dilate(skin.astype(np.uint8) * 255, np.ones((11, 11), dtype=np.uint8)) > 0
+            ink_map = (cv2.morphologyEx(gray, op, k_ink) > 30) & (~person_ignore)
+            hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+            color_ink = (hsv[:, :, 1] > 55) & (~person_ignore) if not is_dark_bg else np.zeros_like(ink_map)
+            ink_score = float(np.count_nonzero(ink_map | color_ink)) / float(gray.size)
+            sol_mask = (ink_map | color_ink)[:, :112]
+            sol_ink = float(np.count_nonzero(sol_mask)) / float(max(1, sol_mask.size))
+
+            # Blurred edge/text energy map on the right/printed zone (ignores blank white background!)
+            edge_map = cv2.GaussianBlur(ink_map.astype(np.float32), (5, 5), 0)
+            right_edge = edge_map[10:125, 110:228]
+
+            return {
+                "skin_ratio": skin_ratio,
+                "center_skin": center_skin,
+                "center_occ": center_occ,
+                "ink_score": ink_score,
+                "sol_ink": sol_ink,
+                "edge_map": edge_map,
+                "right_edge": right_edge,
+                "skin": skin,
+                "is_dark": is_dark_bg,
+            }
+        except Exception:
+            return None
+
+    @staticmethod
+    def _is_same_board_slide(sig_a: dict | None, sig_b: dict | None) -> bool:
+        """Compare blurred text-stroke maps on the printed zone so blank white backgrounds never collapse distinct questions."""
+        if not sig_a or not sig_b:
+            return False
+        if sig_a["is_dark"] != sig_b["is_dark"]:
+            return False
+        ea = sig_a["right_edge"]
+        eb = sig_b["right_edge"]
+        sa = float(np.std(ea))
+        sb = float(np.std(eb))
+        if sa < 0.02 or sb < 0.02:
+            # Fallback to full-canvas edge map for centered title cards
+            ea = sig_a["edge_map"]
+            eb = sig_b["edge_map"]
+            sa, sb = float(np.std(ea)), float(np.std(eb))
+            if sa < 0.02 or sb < 0.02:
+                return False
+        va = (ea - float(np.mean(ea))).ravel()
+        vb = (eb - float(np.mean(eb))).ravel()
+        denom = float(np.linalg.norm(va) * np.linalg.norm(vb))
+        if denom <= 1e-6:
+            return False
+        corr = float(np.dot(va, vb) / denom)
+        return corr >= 0.56
+
+    @staticmethod
+    def _slide_quality_rank(sig: dict | None, ts: float) -> tuple:
+        """Rank candidate frames of the same question: keep teacher out of center question box first, then fullest ink solution."""
+        if not sig:
+            return (0, 0.0, 0.0, ts)
+        if sig["center_skin"] >= 0.025 or sig["center_occ"] >= 0.18:
+            occ_clean = 0
+        else:
+            occ_clean = 1
+        return (
+            occ_clean,
+            round(sig["sol_ink"], 3),
+            round(sig["ink_score"], 3),
+            ts,
+        )
 
     @staticmethod
     def _validate_pdf_quality(
@@ -620,6 +829,461 @@ class PDFGenerationService:
         else:
             pdf.ln(1.0)
 
+    def _render_vision_qa_blocks(
+        self,
+        pdf: _BoardVerseFPDF,
+        notes: ReconstructedNotesResponse,
+        output_mode: OutputModeEnum,
+        printable_w: float,
+        get_cached_image,
+        exported_images: list[bytes],
+    ) -> bool:
+        """
+        Render Vision AI verified lecture items in a crisp, textbook-grade A4 Q&A format:
+        - Chapter/Topic Heading Bar
+        - Question Card: Q# badge + optional exam tag -> Hindi question -> English question -> 2-col options
+        - Teacher's Board Solution (step-by-step TEXT format in soft sky/indigo box, NO pictures in board-exact)
+        - Emerald Final Answer pill
+        - Optional board proof snapshot ONLY in hybrid mode
+        """
+        hindi_detected = False
+        blocks = notes.blocks
+        n = len(blocks)
+        i = 0
+
+        def _draw_shaped_single_line(text_val: str, w_mm: float, h_mm: float, align: str = "L") -> None:
+            self._apply_shaping_for_text(pdf, text_val)
+            if contains_devanagari(text_val):
+                hex_v = "FEFF" + text_val.encode("utf-16-be").hex().upper()
+                pdf._out(f"/Span <</ActualText <{hex_v}>>> BDC")
+                pdf.cell(w_mm, h_mm, text_val, align=align, new_x="LMARGIN", new_y="NEXT")
+                pdf._out("EMC")
+            else:
+                pdf.cell(w_mm, h_mm, text_val, align=align, new_x="LMARGIN", new_y="NEXT")
+
+        while i < n:
+            blk = blocks[i]
+            if re.search(r"[\u0900-\u097F]", blk.text_content or ""):
+                hindi_detected = True
+
+            if blk.block_type == NoteBlockTypeEnum.HEADING:
+                heading = self._sanitize_text_for_pdf(blk.text_content)
+                if heading:
+                    if pdf.get_y() + 18.0 > pdf.page_break_trigger:
+                        pdf.add_page()
+                    pdf.ln(2.0)
+                    y_h = pdf.get_y()
+                    pdf.set_fill_color(30, 41, 59)
+                    pdf.rect(pdf.l_margin, y_h, printable_w, 9.0, style="F")
+                    pdf.set_fill_color(79, 70, 229)
+                    pdf.rect(pdf.l_margin, y_h, 2.5, 9.0, style="F")
+                    pdf.set_font("BVBody", "B", 11.2)
+                    pdf.set_text_color(248, 250, 252)
+                    pdf.set_xy(pdf.l_margin + 5.5, y_h + 1.8)
+                    _draw_shaped_single_line(
+                        self._fit_single_line(pdf, heading, printable_w - 10.0),
+                        printable_w - 10.0,
+                        5.6,
+                    )
+                    pdf.set_y(y_h + 12.0)
+                i += 1
+                continue
+
+            if blk.block_type == NoteBlockTypeEnum.DEFINITION:
+                raw_lines = [self._sanitize_text_for_pdf(ln) for ln in (blk.text_content or "").splitlines() if ln.strip()]
+                if raw_lines:
+                    note_formulas: list[str] = []
+                    note_analysis: list[str] = []
+                    body_lines: list[str] = []
+                    for rln in raw_lines:
+                        if rln.startswith("__FORMULAS__:"):
+                            note_formulas.extend(x.strip() for x in rln.split(":", 1)[1].split("|") if x.strip())
+                        elif rln.startswith("__ANALYSIS__:"):
+                            note_analysis.extend(x.strip() for x in rln.split(":", 1)[1].split("|") if x.strip())
+                        else:
+                            body_lines.append(rln)
+                    c_head = body_lines[0] if body_lines else ("Key Formulas" if note_formulas else "Board Notes")
+                    c_body = "\n".join(body_lines[1:]) if len(body_lines) > 1 else ""
+                    inner_nw = printable_w - 10.0
+                    pdf.set_font("BVBody", "B", 10.2)
+                    h_head = self._estimate_text_height_mm(pdf, c_head, inner_nw, 5.4)
+                    pdf.set_font("BVBody", "", 9.4)
+                    h_body = self._estimate_text_height_mm(pdf, c_body, inner_nw, 4.9) + 1.0 if c_body else 0.0
+                    h_form = 0.0
+                    if note_formulas:
+                        f_txt = "  •  ".join(note_formulas)
+                        pdf.set_font("BVBody", "B", 9.0)
+                        h_form = self._estimate_text_height_mm(pdf, f"Formula: {f_txt}", inner_nw - 4.0, 4.7) + 4.0
+                    h_ana = 0.0
+                    if note_analysis:
+                        a_txt = "  •  ".join(note_analysis)
+                        pdf.set_font("BVBody", "", 8.8)
+                        h_ana = self._estimate_text_height_mm(pdf, f"Board Analysis: {a_txt}", inner_nw - 4.0, 4.5) + 3.8
+                    box_h = h_head + h_body + h_form + h_ana + 7.5
+                    if box_h < 230 and pdf.get_y() + box_h > pdf.page_break_trigger:
+                        pdf.add_page()
+                    y_c = pdf.get_y()
+                    pdf.set_fill_color(248, 250, 252)
+                    pdf.set_draw_color(203, 213, 225)
+                    pdf.rect(pdf.l_margin, y_c, printable_w, box_h, style="FD")
+                    pdf.set_fill_color(100, 116, 139)
+                    pdf.rect(pdf.l_margin, y_c, 2.0, box_h, style="F")
+                    pdf.set_xy(pdf.l_margin + 5.0, y_c + 2.8)
+                    pdf.set_font("BVBody", "B", 10.2)
+                    pdf.set_text_color(15, 23, 42)
+                    self._render_wrapped_text(pdf, inner_nw, 5.4, c_head, x_mm=pdf.l_margin + 5.0)
+                    if c_body:
+                        pdf.ln(0.8)
+                        pdf.set_font("BVBody", "", 9.4)
+                        pdf.set_text_color(51, 65, 85)
+                        self._render_wrapped_text(pdf, inner_nw, 4.9, c_body, x_mm=pdf.l_margin + 5.0)
+                    if note_formulas:
+                        pdf.ln(1.6)
+                        fy = pdf.get_y()
+                        f_line = f"Formula: {'  •  '.join(note_formulas)}"
+                        pdf.set_font("BVBody", "B", 9.0)
+                        fh = self._estimate_text_height_mm(pdf, f_line, inner_nw - 4.0, 4.7) + 2.4
+                        pdf.set_fill_color(238, 242, 255)
+                        pdf.set_draw_color(199, 210, 254)
+                        pdf.rect(pdf.l_margin + 4.5, fy, inner_nw - 1.0, fh, style="FD")
+                        pdf.set_xy(pdf.l_margin + 6.5, fy + 1.2)
+                        pdf.set_text_color(55, 48, 163)
+                        self._render_wrapped_text(pdf, inner_nw - 4.0, 4.7, f_line, x_mm=pdf.l_margin + 6.5)
+                        pdf.set_y(fy + fh)
+                    if note_analysis:
+                        pdf.ln(1.2)
+                        ay_n = pdf.get_y()
+                        a_line = f"Board Analysis: {'  •  '.join(note_analysis)}"
+                        pdf.set_font("BVBody", "", 8.8)
+                        ah = self._estimate_text_height_mm(pdf, a_line, inner_nw - 4.0, 4.5) + 2.2
+                        pdf.set_fill_color(255, 251, 235)
+                        pdf.set_draw_color(253, 230, 138)
+                        pdf.rect(pdf.l_margin + 4.5, ay_n, inner_nw - 1.0, ah, style="FD")
+                        pdf.set_xy(pdf.l_margin + 6.5, ay_n + 1.1)
+                        pdf.set_text_color(146, 64, 14)
+                        self._render_wrapped_text(pdf, inner_nw - 4.0, 4.5, a_line, x_mm=pdf.l_margin + 6.5)
+                        pdf.set_y(ay_n + ah)
+                    pdf.set_y(y_c + box_h + 4.0)
+                i += 1
+                continue
+
+            if blk.block_type != NoteBlockTypeEnum.QUESTION:
+                i += 1
+                continue
+
+            # Consume paired MCQ_OPTIONS and SOLUTION blocks immediately following this QUESTION
+            q_blk = blk
+            opt_blk = None
+            sol_blk = None
+            j = i + 1
+            while j < n and blocks[j].block_type in {NoteBlockTypeEnum.MCQ_OPTIONS, NoteBlockTypeEnum.SOLUTION}:
+                if blocks[j].block_type == NoteBlockTypeEnum.MCQ_OPTIONS and opt_blk is None:
+                    opt_blk = blocks[j]
+                elif blocks[j].block_type == NoteBlockTypeEnum.SOLUTION and sol_blk is None:
+                    sol_blk = blocks[j]
+                j += 1
+            i = j
+
+            q_num = (q_blk.mcq_metadata.question_number if q_blk.mcq_metadata else None) or str(q_blk.sequence_number)
+            exam_tag = self._sanitize_text_for_pdf(q_blk.correction_note or "")
+            raw_q_parts = [self._sanitize_text_for_pdf(p) for p in (q_blk.text_content or "").split("\n\n") if p.strip()]
+            q_hi = ""
+            q_en = ""
+            for p_txt in raw_q_parts:
+                if contains_devanagari(p_txt) and not q_hi:
+                    q_hi = p_txt
+                elif not q_en:
+                    q_en = p_txt
+                else:
+                    q_en = f"{q_en}\n{p_txt}"
+            if q_hi:
+                hindi_detected = True
+
+            opts = [self._sanitize_text_for_pdf(ln) for ln in (opt_blk.text_content.splitlines() if opt_blk and opt_blk.text_content else []) if ln.strip()]
+            raw_sol_lines = [self._sanitize_text_for_pdf(ln) for ln in (sol_blk.text_content.splitlines() if sol_blk and sol_blk.text_content else []) if ln.strip()]
+            sol_step_pairs: list[tuple[str, str]] = []
+            q_formulas: list[str] = []
+            q_analysis: list[str] = []
+            for rsl in raw_sol_lines:
+                if rsl.startswith("__FORMULAS__:"):
+                    q_formulas.extend(x.strip() for x in rsl.split(":", 1)[1].split("|") if x.strip())
+                elif rsl.startswith("__ANALYSIS__:"):
+                    q_analysis.extend(x.strip() for x in rsl.split(":", 1)[1].split("|") if x.strip())
+                elif "\t" in rsl:
+                    left_s, right_f = rsl.split("\t", 1)
+                    rf = right_f.strip()
+                    if rf and not (rf.startswith("(") and rf.endswith(")")):
+                        rf = f"({rf})"
+                    sol_step_pairs.append((left_s.strip(), rf))
+                else:
+                    sol_step_pairs.append((rsl, ""))
+            if any(re.search(r"[\u0900-\u097F]", x) for x in opts + raw_sol_lines):
+                hindi_detected = True
+            marked_ans = self._sanitize_text_for_pdf(
+                (sol_blk.correction_note if sol_blk and sol_blk.correction_note else "")
+                or (opt_blk.mcq_metadata.visible_marked_answer if opt_blk and opt_blk.mcq_metadata and opt_blk.mcq_metadata.visible_marked_answer else "")
+                or (q_blk.mcq_metadata.visible_marked_answer if q_blk.mcq_metadata and q_blk.mcq_metadata.visible_marked_answer else "")
+            )
+
+            # Estimate complete Q card height so a question never orphans away from its options/solution
+            inner_w = printable_w - 8.0
+            est_h = 8.0  # card header bar
+            if q_hi:
+                pdf.set_font("BVBody", "B", 10.3)
+                est_h += self._estimate_text_height_mm(pdf, q_hi, inner_w, 5.4) + 2.5
+            if q_en:
+                pdf.set_font("BVBody", "", 9.8)
+                est_h += self._estimate_text_height_mm(pdf, q_en, inner_w, 4.9) + 2.5
+            use_two_col = bool(opts) and len(opts) <= 4 and all(len(o) <= 38 for o in opts)
+            if opts:
+                pdf.set_font("BVBody", "", 9.5)
+                if use_two_col:
+                    rows = (len(opts) + 1) // 2
+                    est_h += rows * 5.6 + 2.0
+                else:
+                    est_h += sum(self._estimate_text_height_mm(pdf, o, inner_w - 2.0, 4.8) + 0.8 for o in opts) + 2.0
+
+            # Measure solution box height including left step + right-side (formula) column + optional board formula/analysis summary
+            sol_inner_w = inner_w - 4.0
+            has_right_formulas = any(f for _, f in sol_step_pairs)
+            step_col_w = sol_inner_w * 0.58 if has_right_formulas else sol_inner_w
+            formula_col_w = sol_inner_w - step_col_w - 3.0 if has_right_formulas else 0.0
+            sol_row_heights: list[float] = []
+            if sol_step_pairs:
+                for st_left, f_right in sol_step_pairs:
+                    pdf.set_font("BVBody", "", 9.5)
+                    lh_l = self._estimate_text_height_mm(pdf, st_left, step_col_w, 4.9)
+                    lh_r = 0.0
+                    if f_right:
+                        pdf.set_font("BVBody", "", 8.4)
+                        lh_r = self._estimate_text_height_mm(pdf, f_right, formula_col_w, 4.5)
+                    sol_row_heights.append(max(lh_l, lh_r) + 1.1)
+                sol_text_h = sum(sol_row_heights)
+            else:
+                sol_text_h = 4.8
+
+            meta_extra_h = 0.0
+            if q_formulas:
+                pdf.set_font("BVBody", "B", 8.4)
+                meta_extra_h += self._estimate_text_height_mm(pdf, f"Formula Used: {'  •  '.join(q_formulas)}", sol_inner_w, 4.4) + 1.8
+            if q_analysis:
+                pdf.set_font("BVBody", "", 8.4)
+                meta_extra_h += self._estimate_text_height_mm(pdf, f"Key Analysis: {'  •  '.join(q_analysis)}", sol_inner_w, 4.4) + 1.8
+            if meta_extra_h > 0:
+                meta_extra_h += 2.2
+            sol_box_h = 7.2 + sol_text_h + meta_extra_h + 2.5
+            ans_h = 8.5 if marked_ans else 0.0
+
+            proof_img = None
+            proof_est_h = 0.0
+            if output_mode == OutputModeEnum.HYBRID and (q_blk.image_url or q_blk.fallback_image_url):
+                proof_img = get_cached_image(q_blk, False)
+                if proof_img:
+                    _, piw, pih, _ = proof_img
+                    p_asp = pih / max(1, piw)
+                    ptw = min(printable_w - 6.0, 74.0 / max(p_asp, 0.08))
+                    proof_est_h = min(74.0, ptw * p_asp) + 7.0
+
+            total_card_h = est_h + sol_box_h + ans_h + proof_est_h + 6.0
+            if total_card_h <= 250.0 and pdf.get_y() + total_card_h > pdf.page_break_trigger:
+                pdf.add_page()
+            elif pdf.get_y() + 36.0 > pdf.page_break_trigger:
+                pdf.add_page()
+
+            # --- Question Header Strip ---
+            hdr_y = pdf.get_y()
+            pdf.set_fill_color(241, 245, 249)
+            pdf.set_draw_color(203, 213, 225)
+            pdf.rect(pdf.l_margin, hdr_y, printable_w, 7.2, style="FD")
+            pdf.set_fill_color(79, 70, 229)
+            pdf.rect(pdf.l_margin, hdr_y, 2.2, 7.2, style="F")
+
+            pdf.set_xy(pdf.l_margin + 4.5, hdr_y + 1.2)
+            pdf.set_font("BVBody", "B", 10.0)
+            pdf.set_text_color(30, 27, 75)
+            pdf.set_text_shaping(True, direction="ltr")
+            pdf.cell(40.0, 4.8, f"Question {q_num}", align="L")
+            if exam_tag:
+                pdf.set_font("BVBody", "", 8.2)
+                pdf.set_text_color(71, 85, 105)
+                pdf.cell(printable_w - 47.0, 4.8, self._fit_single_line(pdf, exam_tag, printable_w - 50.0), align="R")
+            pdf.set_y(hdr_y + 9.4)
+
+            # --- Verbatim Hindi Question ---
+            if q_hi:
+                pdf.set_font("BVBody", "B", 10.2)
+                pdf.set_text_color(15, 23, 42)
+                self._render_wrapped_text(pdf, inner_w, 5.4, q_hi, x_mm=pdf.l_margin + 4.0)
+                pdf.ln(1.8)
+
+            # --- Verbatim English Question ---
+            if q_en:
+                pdf.set_font("BVBody", "", 9.7)
+                pdf.set_text_color(30, 41, 59)
+                self._render_wrapped_text(pdf, inner_w, 4.9, q_en, x_mm=pdf.l_margin + 4.0)
+                pdf.ln(1.8)
+
+            # --- Options Grid ---
+            if opts:
+                pdf.set_font("BVBody", "", 9.5)
+                pdf.set_text_color(15, 23, 42)
+                if use_two_col:
+                    col_w = (inner_w - 4.0) / 2.0
+                    for idx_o in range(0, len(opts), 2):
+                        if pdf.get_y() + 5.8 > pdf.page_break_trigger:
+                            pdf.add_page()
+                        row_y = pdf.get_y()
+                        left_opt = opts[idx_o]
+                        self._apply_shaping_for_text(pdf, left_opt)
+                        pdf.set_xy(pdf.l_margin + 5.0, row_y)
+                        if contains_devanagari(left_opt):
+                            hex_l = "FEFF" + left_opt.encode("utf-16-be").hex().upper()
+                            pdf._out(f"/Span <</ActualText <{hex_l}>>> BDC")
+                            pdf.cell(col_w, 5.2, left_opt, align="L")
+                            pdf._out("EMC")
+                        else:
+                            pdf.cell(col_w, 5.2, left_opt, align="L")
+                        if idx_o + 1 < len(opts):
+                            right_opt = opts[idx_o + 1]
+                            self._apply_shaping_for_text(pdf, right_opt)
+                            pdf.set_xy(pdf.l_margin + 5.0 + col_w + 3.0, row_y)
+                            if contains_devanagari(right_opt):
+                                hex_r = "FEFF" + right_opt.encode("utf-16-be").hex().upper()
+                                pdf._out(f"/Span <</ActualText <{hex_r}>>> BDC")
+                                pdf.cell(col_w, 5.2, right_opt, align="L")
+                                pdf._out("EMC")
+                            else:
+                                pdf.cell(col_w, 5.2, right_opt, align="L")
+                        pdf.set_y(row_y + 5.5)
+                else:
+                    for opt_line in opts:
+                        self._render_wrapped_text(pdf, inner_w - 2.0, 4.8, opt_line, x_mm=pdf.l_margin + 5.0)
+                        pdf.ln(0.5)
+                pdf.ln(1.8)
+
+            # --- Teacher's Board Solution (Text Format Box) ---
+            if pdf.get_y() + sol_box_h > pdf.page_break_trigger:
+                pdf.add_page()
+            sol_y = pdf.get_y()
+            pdf.set_fill_color(240, 247, 255)
+            pdf.set_draw_color(191, 219, 254)
+            pdf.rect(pdf.l_margin + 2.0, sol_y, printable_w - 4.0, sol_box_h, style="FD")
+            pdf.set_fill_color(37, 99, 235)
+            pdf.rect(pdf.l_margin + 2.0, sol_y, 1.5, sol_box_h, style="F")
+
+            pdf.set_xy(pdf.l_margin + 6.0, sol_y + 1.8)
+            pdf.set_font("BVBody", "B", 8.6)
+            pdf.set_text_color(30, 64, 175)
+            pdf.set_text_shaping(True, direction="ltr")
+            if has_right_formulas:
+                pdf.cell(step_col_w, 4.4, "Solution (Teacher's Board Steps)", align="L")
+                pdf.set_font("BVBody", "B", 8.0)
+                pdf.set_text_color(67, 56, 202)
+                pdf.cell(sol_inner_w - step_col_w, 4.4, "(Formula / Rule Used)", align="R", new_x="LMARGIN", new_y="NEXT")
+            else:
+                pdf.cell(0, 4.4, "Solution (Teacher's Board Steps)", new_x="LMARGIN", new_y="NEXT")
+            pdf.ln(0.6)
+
+            if sol_step_pairs:
+                for (st_left, f_right), row_h in zip(sol_step_pairs, sol_row_heights):
+                    row_y = pdf.get_y()
+                    pdf.set_font("BVBody", "", 9.5)
+                    pdf.set_text_color(15, 23, 42)
+                    self._render_wrapped_text(pdf, step_col_w, 4.9, st_left, x_mm=pdf.l_margin + 6.0)
+                    if f_right:
+                        pdf.set_xy(pdf.l_margin + 6.0 + step_col_w + 2.0, row_y + 0.2)
+                        pdf.set_font("BVBody", "", 8.4)
+                        pdf.set_text_color(67, 56, 202)
+                        self._apply_shaping_for_text(pdf, f_right)
+                        f_lines = pdf.multi_cell(formula_col_w, 4.5, f_right, dry_run=True, output="LINES")
+                        fy_cur = row_y + 0.2
+                        for fl in f_lines:
+                            pdf.set_xy(pdf.l_margin + 6.0 + step_col_w + 2.0, fy_cur)
+                            if contains_devanagari(fl):
+                                hex_f = "FEFF" + fl.encode("utf-16-be").hex().upper()
+                                pdf._out(f"/Span <</ActualText <{hex_f}>>> BDC")
+                                pdf.cell(formula_col_w, 4.5, fl, align="R")
+                                pdf._out("EMC")
+                            else:
+                                pdf.cell(formula_col_w, 4.5, fl, align="R")
+                            fy_cur += 4.5
+                    pdf.set_y(row_y + row_h)
+            else:
+                pdf.set_font("BVBody", "", 9.5)
+                pdf.set_text_color(100, 116, 139)
+                self._render_wrapped_text(
+                    pdf,
+                    sol_inner_w,
+                    4.8,
+                    "No handwritten solution steps visible on the board for this question.",
+                    x_mm=pdf.l_margin + 6.0,
+                )
+
+            if meta_extra_h > 0:
+                pdf.ln(1.0)
+                pdf.set_draw_color(191, 219, 254)
+                pdf.line(pdf.l_margin + 6.0, pdf.get_y(), pdf.l_margin + 6.0 + sol_inner_w, pdf.get_y())
+                pdf.ln(1.2)
+                if q_formulas:
+                    pdf.set_font("BVBody", "B", 8.4)
+                    pdf.set_text_color(55, 48, 163)
+                    self._render_wrapped_text(
+                        pdf,
+                        sol_inner_w,
+                        4.4,
+                        f"Formula Used: {'  •  '.join(q_formulas)}",
+                        x_mm=pdf.l_margin + 6.0,
+                    )
+                    pdf.ln(0.8)
+                if q_analysis:
+                    pdf.set_font("BVBody", "", 8.4)
+                    pdf.set_text_color(146, 64, 14)
+                    self._render_wrapped_text(
+                        pdf,
+                        sol_inner_w,
+                        4.4,
+                        f"Key Analysis: {'  •  '.join(q_analysis)}",
+                        x_mm=pdf.l_margin + 6.0,
+                    )
+            pdf.set_y(sol_y + sol_box_h + 2.2)
+
+            # --- Final Answer Pill ---
+            if marked_ans:
+                if pdf.get_y() + 8.0 > pdf.page_break_trigger:
+                    pdf.add_page()
+                ay = pdf.get_y()
+                ans_txt = f"Final Answer: {marked_ans}"
+                pdf.set_fill_color(236, 253, 245)
+                pdf.set_draw_color(167, 243, 208)
+                pdf.rect(pdf.l_margin + 2.0, ay, printable_w - 4.0, 6.6, style="FD")
+                pdf.set_xy(pdf.l_margin + 5.0, ay + 1.0)
+                pdf.set_font("BVBody", "B", 9.5)
+                pdf.set_text_color(6, 95, 70)
+                _draw_shaped_single_line(ans_txt, printable_w - 10.0, 4.6)
+                pdf.set_y(ay + 8.4)
+
+            # --- Optional Board Snapshot ONLY in hybrid mode ---
+            if proof_img:
+                img_bytes, iw, ih, _ = proof_img
+                exported_images.append(img_bytes)
+                self._render_image_fitted(
+                    pdf,
+                    img_bytes,
+                    iw,
+                    ih,
+                    caption=f"Board Reference · Q{q_num}",
+                    max_width_mm=printable_w - 6.0,
+                    max_height_mm=74.0,
+                )
+
+            # Subtle divider between questions
+            pdf.ln(1.5)
+            pdf.set_draw_color(226, 232, 240)
+            pdf.line(pdf.l_margin, pdf.get_y(), pdf.w - pdf.r_margin, pdf.get_y())
+            pdf.ln(3.5)
+
+        return hindi_detected
+
     def generate_pdf(
         self,
         notes: ReconstructedNotesResponse,
@@ -641,9 +1305,11 @@ class PDFGenerationService:
         project_id = notes.project_id
         reg_ttf, bold_ttf, sym_ttf = self._ensure_local_fonts()
         mode_label = _MODE_LABELS[output_mode]
-        doc_title = self._sanitize_text_for_pdf(notes.project_title or "Lecture Notes")
-        src_part = self._sanitize_text_for_pdf(notes.source_attribution or video_id)
+        doc_title = self._sanitize_text_for_pdf(self._format_clean_title(notes.project_title or "Lecture Notes"))
+        src_part = self._sanitize_text_for_pdf(self._format_clean_title(notes.source_attribution or video_id))
         subj_raw = notes.subject or ""
+        if subj_raw.strip().lower() == "recovered backend upload":
+            subj_raw = ""
 
         pdf = _BoardVerseFPDF(doc_title=doc_title, mode_label=mode_label, source_label=src_part)
         pdf.set_margins(14, 13, 14)
@@ -661,41 +1327,54 @@ class PDFGenerationService:
         pdf.add_page()
         printable_w = pdf.w - pdf.l_margin - pdf.r_margin
 
-        # --- Clean Student-Ready Cover Header ---
+        # --- Clean Student-Ready Cover Header (width-safe, zero overflow) ---
+        banner_h = 21.0
+        banner_y = pdf.get_y()
         pdf.set_fill_color(15, 23, 42)
-        pdf.rect(pdf.l_margin, pdf.get_y(), printable_w, 20, style="F")
-        pdf.set_xy(pdf.l_margin + 5, pdf.get_y() + 3.5)
-        pdf.set_font("BVBody", "B", 14.5)
+        pdf.rect(pdf.l_margin, banner_y, printable_w, banner_h, style="F")
+        pdf.set_xy(pdf.l_margin + 5, banner_y + 3.8)
+        pdf.set_font("BVBody", "B", 13.5)
         pdf.set_text_color(248, 250, 252)
-        cover_title = f"BoardVerse AI — {doc_title[:58]}"
-        self._apply_shaping_for_text(pdf, cover_title)
+        cover_title_raw = f"BoardVerse AI — {doc_title}"
+        self._apply_shaping_for_text(pdf, cover_title_raw)
+        cover_title = self._fit_single_line(pdf, cover_title_raw, printable_w - 10.0)
         if contains_devanagari(cover_title):
             hex_u = "FEFF" + cover_title.encode("utf-16-be").hex().upper()
             pdf._out(f"/Span <</ActualText <{hex_u}>>> BDC")
-            pdf.cell(0, 6.5, cover_title, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(printable_w - 10.0, 6.8, cover_title, new_x="LMARGIN", new_y="NEXT")
             pdf._out("EMC")
         else:
-            pdf.cell(0, 6.5, cover_title, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(printable_w - 10.0, 6.8, cover_title, new_x="LMARGIN", new_y="NEXT")
 
         pdf.set_x(pdf.l_margin + 5)
-        pdf.set_font("BVBody", "", 9.2)
+        pdf.set_font("BVBody", "", 9.0)
         pdf.set_text_color(203, 213, 225)
         subj_part = f"Subject: {subj_raw}  ·  " if subj_raw else ""
-        cover_sub = f"{subj_part}{mode_label}  ·  Source: {src_part[:48]}"
-        self._apply_shaping_for_text(pdf, cover_sub)
+        cover_sub_raw = f"{subj_part}{mode_label}  ·  Source: {src_part}"
+        self._apply_shaping_for_text(pdf, cover_sub_raw)
+        cover_sub = self._fit_single_line(pdf, cover_sub_raw, printable_w - 10.0)
         if contains_devanagari(cover_sub):
             hex_s = "FEFF" + cover_sub.encode("utf-16-be").hex().upper()
             pdf._out(f"/Span <</ActualText <{hex_s}>>> BDC")
-            pdf.cell(0, 5.2, cover_sub, new_x="LMARGIN", new_y="NEXT")
+            pdf.cell(printable_w - 10.0, 5.2, cover_sub, new_x="LMARGIN", new_y="NEXT")
             pdf._out("EMC")
         else:
-            pdf.cell(0, 5.2, cover_sub, new_x="LMARGIN", new_y="NEXT")
-        pdf.set_y(pdf.get_y() + 5.0)
+            pdf.cell(printable_w - 10.0, 5.2, cover_sub, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_y(banner_y + banner_h + 4.5)
 
         hindi_detected = False
         ext_run = notes.summary.extraction_run_id
         ocr_run = notes.summary.ocr_run_id
         exported_images: list[bytes] = []
+        img_cache: dict[tuple[str, bool], tuple[bytes, int, int, str] | None] = {}
+
+        def _get_cached_image(blk_obj: ReconstructedBoardBlockSchema, prefer_snap: bool) -> tuple[bytes, int, int, str] | None:
+            ck = (blk_obj.source_frame_id, prefer_snap)
+            if ck not in img_cache:
+                img_cache[ck] = self._resolve_block_image_bytes(
+                    notes.video_id, ext_run, ocr_run, blk_obj, prefer_board_snapshot=prefer_snap
+                )
+            return img_cache[ck]
 
         # --- Mode 2: Original Snapshot Book ---
         if output_mode == OutputModeEnum.ORIGINAL_SNAPSHOT:
@@ -749,27 +1428,82 @@ class PDFGenerationService:
             if not snapshot_blocks:
                 snapshot_blocks = notes.blocks[: min(30, len(notes.blocks))]
 
-            prev_snap_bytes: bytes | None = None
-            snap_out_num = 0
+            # Group slides belonging to the same printed question/title card and keep the SINGLE cleanest, fullest solved board
+            slide_groups: list[dict] = []
             for blk in snapshot_blocks:
-                resolved = self._resolve_block_image_bytes(
-                    notes.video_id, ext_run, ocr_run, blk, prefer_board_snapshot=True
-                )
+                resolved = _get_cached_image(blk, True)
                 if not resolved:
                     continue
                 img_bytes, iw, ih, _ = resolved
-                if self._is_duplicate_visual_bytes(prev_snap_bytes, img_bytes):
+                if self._is_near_blank_board(img_bytes):
                     continue
-                prev_snap_bytes = img_bytes
+                sig = self._compute_slide_signature(img_bytes)
+                q_m = re.match(r"^(?:Q(?:uestion)?\.?\s*)?(\d+)\s*[.)]", (blk.text_content or "").strip(), re.IGNORECASE)
+                q_num = q_m.group(1) if q_m else None
+                rank = self._slide_quality_rank(sig, float(blk.timestamp_seconds or 0.0))
+
+                merged = False
+                if slide_groups:
+                    prev_g = slide_groups[-1]
+                    same_q = bool(q_num and prev_g["q_num"] and q_num == prev_g["q_num"])
+                    diff_q = bool(q_num and prev_g["q_num"] and q_num != prev_g["q_num"])
+                    if not diff_q and (
+                        same_q
+                        or self._is_duplicate_visual_bytes(prev_g["img_bytes"], img_bytes)
+                        or self._is_same_board_slide(prev_g["sig"], sig)
+                    ):
+                        if re.search(r"[\u0900-\u097F]", blk.text_content or ""):
+                            prev_g["has_hindi"] = True
+                        if rank > prev_g["rank"]:
+                            prev_g["blk"] = blk
+                            prev_g["img_bytes"] = img_bytes
+                            prev_g["iw"] = iw
+                            prev_g["ih"] = ih
+                            prev_g["sig"] = sig
+                            prev_g["rank"] = rank
+                            if q_num and not prev_g["q_num"]:
+                                prev_g["q_num"] = q_num
+                        merged = True
+
+                if not merged:
+                    slide_groups.append(
+                        {
+                            "blk": blk,
+                            "img_bytes": img_bytes,
+                            "iw": iw,
+                            "ih": ih,
+                            "sig": sig,
+                            "q_num": q_num,
+                            "rank": rank,
+                            "has_hindi": bool(re.search(r"[\u0900-\u097F]", blk.text_content or "")),
+                        }
+                    )
+
+            snap_out_num = 0
+            last_valid_q = 0
+            for grp in slide_groups:
+                blk = grp["blk"]
+                img_bytes = grp["img_bytes"]
+                iw = grp["iw"]
+                ih = grp["ih"]
                 exported_images.append(img_bytes)
                 snap_out_num += 1
-                if re.search(r"[\u0900-\u097F]", blk.text_content):
+                if grp.get("has_hindi") or re.search(r"[\u0900-\u097F]", blk.text_content):
                     hindi_detected = True
 
-                cap = f"Board Snapshot {snap_out_num}"
+                # Monotonic question badge check prevents misread OCR numbers like Q72 or Q44
+                q_tag = ""
+                raw_q = grp["q_num"]
+                if raw_q and raw_q.isdigit():
+                    qv = int(raw_q)
+                    if (last_valid_q == 0 and qv == 1) or (last_valid_q > 0 and last_valid_q < qv <= last_valid_q + 3):
+                        q_tag = f"Q{qv} · "
+                        last_valid_q = qv
+                ts_tag = f" · {blk.formatted_timestamp[:5]}" if (include_timestamps and blk.formatted_timestamp) else ""
+                cap = f"{q_tag}Board Slide {snap_out_num}{ts_tag}"
                 corr_txt = ""
 
-                # Fit 2 full-width 16:9 boards per A4 page cleanly
+                # Fit 2 crisp, large full-width 16:9 boards per A4 page cleanly
                 self._render_image_fitted(
                     pdf,
                     img_bytes,
@@ -777,7 +1511,7 @@ class PDFGenerationService:
                     ih,
                     caption=cap,
                     max_width_mm=printable_w,
-                    max_height_mm=106.0,
+                    max_height_mm=118.0,
                 )
                 if corr_txt:
                     pdf.set_font("BVBody", "", 9.5)
@@ -789,8 +1523,18 @@ class PDFGenerationService:
                     pdf.ln(2.5)
                 else:
                     pdf.ln(2.0)
+        elif any(b.block_id.startswith("vqa_") for b in notes.blocks):
+            # --- Dedicated Textbook Q&A Renderer for Vision AI verified bilingual blocks (vqa_*) ---
+            hindi_detected = self._render_vision_qa_blocks(
+                pdf=pdf,
+                notes=notes,
+                output_mode=output_mode,
+                printable_w=printable_w,
+                get_cached_image=_get_cached_image,
+                exported_images=exported_images,
+            )
         else:
-            # --- Mode 1 (Board Exact) and Mode 3 (Hybrid) ---
+            # --- Mode 1 (Board Exact) and Mode 3 (Hybrid) offline OCR fallback ---
             rendered_image_frames: set[str] = set()
             n_blocks = len(notes.blocks)
             prev_hyb_bytes: bytes | None = None
@@ -881,14 +1625,16 @@ class PDFGenerationService:
 
                 img_payload = None
                 if should_render_image:
-                    img_payload = self._resolve_block_image_bytes(
-                        notes.video_id, ext_run, ocr_run, blk, prefer_board_snapshot=False
-                    )
+                    img_payload = _get_cached_image(blk, False)
+                    if img_payload and self._is_near_blank_board(img_payload[0]):
+                        img_payload = None
                     if img_payload and self._is_duplicate_visual_bytes(prev_hyb_bytes, img_payload[0]):
                         img_payload = None
 
+                txt = self._filter_noisy_ocr_for_pdf(txt, blk, has_image=bool(img_payload))
+
                 fallback_notice = ""
-                if not txt and is_unresolved:
+                if not txt and is_unresolved and img_payload:
                     fallback_notice = "Board text could not be recognized reliably; refer to the original board image below."
                 elif not txt and img_payload and output_mode == OutputModeEnum.BOARD_EXACT:
                     fallback_notice = "Board content preserved directly from the lecture board."
@@ -897,6 +1643,7 @@ class PDFGenerationService:
                     continue
 
                 # Estimate whole block height (+ lookahead to MCQ options if this is a Question)
+                hero_img_max_h = 94.0 if output_mode == OutputModeEnum.HYBRID else 68.0
                 font_size = 11.2 if is_question or is_heading else 10.2
                 line_h = 5.6 if is_question or is_heading else 5.0
                 pdf.set_font("BVBody", "B" if (is_question or is_heading) else "", font_size)
@@ -907,8 +1654,8 @@ class PDFGenerationService:
                 if img_payload:
                     _, iw, ih, _ = img_payload
                     aspect = ih / max(1, iw)
-                    tw = min(printable_w - 4, 56.0 / max(aspect, 0.08))
-                    img_est_h = min(56.0, tw * aspect) + 8.0
+                    tw = min(printable_w - 4, hero_img_max_h / max(aspect, 0.08))
+                    img_est_h = min(hero_img_max_h, tw * aspect) + 8.0
 
                 lookahead_h = 0.0
                 if is_question and idx + 1 < n_blocks:
@@ -927,15 +1674,13 @@ class PDFGenerationService:
                                 NoteBlockTypeEnum.SOLUTION,
                                 NoteBlockTypeEnum.DIAGRAM,
                             } and (nxt2.image_url or nxt2.fallback_image_url):
-                                nxt_img2 = self._resolve_block_image_bytes(
-                                    notes.video_id, ext_run, ocr_run, nxt2, prefer_board_snapshot=False
-                                )
-                                if nxt_img2:
+                                nxt_img2 = _get_cached_image(nxt2, False)
+                                if nxt_img2 and not self._is_near_blank_board(nxt_img2[0]):
                                     _, niw2, nih2, _ = nxt_img2
                                     nasp2 = nih2 / max(1, niw2)
-                                    ntw2 = min(printable_w - 2.0, 56.0 / max(nasp2, 0.08))
+                                    ntw2 = min(printable_w - 2.0, hero_img_max_h / max(nasp2, 0.08))
                                     nxt_notice_pad = 5.5 if (output_mode == OutputModeEnum.BOARD_EXACT and not (nxt2.text_content or "").strip()) else 0.0
-                                    lookahead_h += min(56.0, ntw2 * nasp2) + 12.0 + nxt_notice_pad
+                                    lookahead_h += min(hero_img_max_h, ntw2 * nasp2) + 12.0 + nxt_notice_pad
                     elif nxt.block_type in {
                         NoteBlockTypeEnum.HANDWRITTEN_CALCULATION,
                         NoteBlockTypeEnum.BOARD_SNAPSHOT,
@@ -943,15 +1688,13 @@ class PDFGenerationService:
                         NoteBlockTypeEnum.SOLUTION,
                         NoteBlockTypeEnum.DIAGRAM,
                     } and (nxt.image_url or nxt.fallback_image_url) and not img_payload:
-                        nxt_img = self._resolve_block_image_bytes(
-                            notes.video_id, ext_run, ocr_run, nxt, prefer_board_snapshot=False
-                        )
-                        if nxt_img:
+                        nxt_img = _get_cached_image(nxt, False)
+                        if nxt_img and not self._is_near_blank_board(nxt_img[0]):
                             _, niw, nih, _ = nxt_img
                             nasp = nih / max(1, niw)
-                            ntw = min(printable_w - 2.0, 56.0 / max(nasp, 0.08))
+                            ntw = min(printable_w - 2.0, hero_img_max_h / max(nasp, 0.08))
                             nxt_notice_pad = 5.5 if (output_mode == OutputModeEnum.BOARD_EXACT and not (nxt.text_content or "").strip()) else 0.0
-                            lookahead_h += min(56.0, ntw * nasp) + 12.0 + nxt_notice_pad
+                            lookahead_h += min(hero_img_max_h, ntw * nasp) + 12.0 + nxt_notice_pad
 
                 header_h = 6.5 if (is_question or is_heading or fallback_notice) else 0.0
                 pair_pad = 14.0 if lookahead_h > 0 else 7.0
@@ -1041,7 +1784,7 @@ class PDFGenerationService:
                         ih,
                         caption=cap,
                         max_width_mm=printable_w - 2.0,
-                        max_height_mm=56.0,
+                        max_height_mm=hero_img_max_h,
                     )
 
                 pdf.ln(1.5)
