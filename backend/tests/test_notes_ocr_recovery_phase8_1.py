@@ -1496,6 +1496,8 @@ def test_phase8_3_upload_to_download_automatic_pipeline_progression(tmp_path: Pa
         ocr_storage_path=str(tmp_path / "ocr"),
         notes_storage_path=str(tmp_path / "notes"),
         frame_auto_extract_on_upload=True,
+        gemini_api_key="",
+        openai_api_key="",
     )
     app.dependency_overrides[get_settings] = lambda: s
     try:

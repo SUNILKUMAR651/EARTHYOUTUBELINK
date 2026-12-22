@@ -138,3 +138,174 @@ def test_vision_json_cleaning_merging_and_text_only_qa_pdf(tmp_path: Path) -> No
     assert "(% = Diff / Base × 100%)" in full_text
     assert "MP / CP = (100 + P%) / (100 - D%)" in full_text
     assert "1562500" in full_text
+
+
+def test_fast_upload_prep_and_vision_direct_without_ocr(tmp_path: Path) -> None:
+    import json
+    import time
+    from datetime import datetime, timezone
+
+    import cv2
+    import numpy as np
+
+    from app.schemas.frame_schema import (
+        CandidateEventTypeEnum,
+        ExtractedFrameMetadata,
+        ExtractionJobStatusEnum,
+        ExtractionJobStatusResponse,
+        ExtractionModeEnum,
+        ExtractionSummarySchema,
+    )
+    from app.services.board_reconstruction_service import BoardReconstructionService
+    from app.services.ffmpeg_service import FFmpegService
+    from app.services.frame_storage_service import FrameStorageService
+    from app.services.notes_job_service import NotesJobService
+
+    # 1. Default frame format is fast JPEG (not slow full-res PNG)
+    base_cfg = Settings()
+    assert base_cfg.frame_output_format == "jpg"
+    assert base_cfg.frame_jpeg_quality == 92
+
+    # 2. Readable non-H.264/non-MP4 (.mp4 mp4v or .mkv) skips slow full re-encode
+    s_vision = Settings(
+        upload_dir=str(tmp_path / "uploads"),
+        output_dir=str(tmp_path / "outputs"),
+        prepared_dir=str(tmp_path / "outputs" / "prepared"),
+        frame_storage_path=str(tmp_path / "frames"),
+        ocr_storage_path=str(tmp_path / "ocr"),
+        notes_storage_path=str(tmp_path / "outputs" / "notes"),
+        fonts_cache_path=str(tmp_path / "assets" / "fonts"),
+        notes_min_free_disk_mb=1,
+        gemini_api_key="test-fake-key-for-routing-only",
+        openai_api_key="",
+    )
+    s_offline = s_vision.model_copy(update={"gemini_api_key": "", "openai_api_key": ""})
+
+    vid = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+    sample_mp4 = s_vision.upload_path / f"{vid}.mp4"
+    writer = cv2.VideoWriter(str(sample_mp4), cv2.VideoWriter_fourcc(*"mp4v"), 5.0, (640, 360))
+    assert writer.isOpened()
+    frame = np.full((360, 640, 3), 245, dtype=np.uint8)
+    cv2.putText(frame, "1. 2x + 4 = 10 => x = 3", (40, 180), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (10, 10, 10), 3)
+    for _ in range(10):
+        writer.write(frame)
+    writer.release()
+
+    ffmpeg_svc = FFmpegService(s_vision)
+    meta = ffmpeg_svc.extract_and_validate_metadata(sample_mp4)
+    t0 = time.monotonic()
+    prepared_available, prep_note = ffmpeg_svc.prepare_video_for_processing(sample_mp4, vid, meta)
+    assert time.monotonic() - t0 < 10.0
+    assert prepared_available is False
+    assert "without slow re-encoding" in prep_note
+
+    # 3. Vision fast-path resolves directly from Phase 4 manifest.json with zero OCR run;
+    #    offline mode still returns None (keeps strict HTTP 422 guard intact).
+    (s_vision.upload_path / f"{vid}.meta.json").write_text(
+        json.dumps(
+            {
+                "video_id": vid,
+                "original_filename": "fast.mp4",
+                "stored_filename": f"{vid}.mp4",
+                "file_size_bytes": sample_mp4.stat().st_size,
+                "duration_seconds": meta.duration_seconds,
+                "width": meta.width,
+                "height": meta.height,
+                "resolution": meta.resolution,
+                "frame_rate": meta.frame_rate,
+                "frame_rate_raw": meta.frame_rate_raw,
+                "video_codec": meta.video_codec,
+                "audio_codec": None,
+                "pixel_format": meta.pixel_format,
+                "file_format": meta.file_format,
+                "output_mode": "board-exact",
+                "quality": "balanced",
+                "uploaded_at": datetime.now(timezone.utc).isoformat(),
+                "processing_status": "preparation_completed",
+                "prepared_available": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    f_store = FrameStorageService(s_vision)
+    ext_run = "ext_fast_01"
+    f_id = "f_00001_abcd1234"
+    f_bytes, fw, fh, f_fmt = f_store.save_frame_and_thumbnail(vid, ext_run, f_id, frame, output_format="jpg")
+    assert f_fmt == "jpg"
+    now = datetime.now(timezone.utc)
+    f_meta = ExtractedFrameMetadata(
+        frame_id=f_id,
+        video_id=vid,
+        extraction_run_id=ext_run,
+        sequence_number=1,
+        source_frame_number=1,
+        timestamp_seconds=0.2,
+        formatted_timestamp="00:00.200",
+        width=fw,
+        height=fh,
+        image_format=f_fmt,
+        image_size_bytes=f_bytes,
+        image_url=f"/api/v1/video/{vid}/frames/{f_id}/image?run_id={ext_run}",
+        thumbnail_url=f"/api/v1/video/{vid}/frames/{f_id}/thumbnail?run_id={ext_run}",
+        sharpness_score=200.0,
+        brightness_score=230.0,
+        contrast_score=40.0,
+        exposure_status="well_exposed",
+        visual_change_score=1.0,
+        localized_change_score=1.0,
+        is_low_quality=False,
+        candidate_event_type=CandidateEventTypeEnum.INITIAL_FRAME,
+        selection_reason="initial",
+        extraction_timestamp=now,
+    )
+    f_sum = ExtractionSummarySchema(
+        video_id=vid,
+        extraction_run_id=ext_run,
+        original_duration_seconds=meta.duration_seconds,
+        original_resolution=meta.resolution,
+        original_frame_rate=meta.frame_rate,
+        extraction_mode=ExtractionModeEnum.BALANCED,
+        configured_sample_fps=2.0,
+        output_format="jpg",
+        analyzed_frame_count=5,
+        selected_frame_count=1,
+        redundant_frame_count=4,
+        low_quality_candidate_count=0,
+        potential_transition_count=0,
+        possible_erasure_count=0,
+        generated_storage_bytes=f_bytes,
+        total_extraction_duration_seconds=0.2,
+        processing_status=ExtractionJobStatusEnum.EXTRACTION_COMPLETED,
+        started_at=now,
+        completed_at=now,
+    )
+    f_store.save_manifest(vid, ext_run, f_sum, [f_meta])
+    f_store.save_status(
+        ExtractionJobStatusResponse(
+            video_id=vid,
+            extraction_run_id=ext_run,
+            status=ExtractionJobStatusEnum.EXTRACTION_COMPLETED,
+            phase="Phase 4 (Frame Extraction Completed)",
+            progress_percent=100,
+            current_activity="done",
+            extraction_mode=ExtractionModeEnum.BALANCED,
+            configured_sample_fps=2.0,
+            analyzed_frame_count=5,
+            selected_frame_count=1,
+            redundant_frame_count=4,
+            summary=f_sum,
+            updated_at=now,
+            completed_at=now,
+        )
+    )
+
+    assert NotesJobService(s_offline)._resolve_live_version_info(vid) is None
+    info = NotesJobService(s_vision)._resolve_live_version_info(vid)
+    assert info is not None
+    assert info[0] == ext_run and info[1] == "vision_direct"
+
+    vis_doc = BoardReconstructionService(s_vision).build_fast_visual_notes(vid)
+    assert vis_doc.summary.ocr_run_id == "vision_direct"
+    assert vis_doc.total_blocks == 1
+    assert vis_doc.blocks[0].image_url == f_meta.image_url

@@ -41,9 +41,9 @@ class Settings(BaseSettings):
     frame_balanced_sample_fps: float = 2.0
     frame_high_quality_sample_fps: float = 5.0
     frame_max_accuracy_sample_fps: float = 10.0
-    frame_output_format: str = "png"
+    frame_output_format: str = "jpg"
     frame_png_compression: int = 1
-    frame_jpeg_quality: int = 95
+    frame_jpeg_quality: int = 92
     frame_thumbnail_width: int = 320
     frame_max_concurrent_jobs: int = 1
     frame_processing_timeout_seconds: int = 7200

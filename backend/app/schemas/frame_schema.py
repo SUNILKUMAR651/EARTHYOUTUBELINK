@@ -81,8 +81,8 @@ class FrameExtractionRequest(BaseModel):
         description="Maintain a rolling pre-transition buffer to preserve board states prior to erasures/transitions.",
     )
     output_format: Literal["png", "jpg"] = Field(
-        default="png",
-        description="Stored original frame format (lossless png recommended, or high-quality jpg).",
+        default="jpg",
+        description="Stored original frame format (high-quality jpg recommended for speed, or lossless png).",
     )
     project_id: str | None = Field(
         default=None,

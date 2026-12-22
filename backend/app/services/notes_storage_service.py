@@ -157,6 +157,11 @@ class NotesStorageService:
         if results_file.is_file():
             st = results_file.stat()
             hasher.update(f"|results={st.st_size}:{int(st.st_mtime_ns)}".encode("utf-8"))
+        elif ocr_run_id == "vision_direct":
+            manifest_file = self.settings.frames_path / safe_vid / extraction_run_id / "manifest.json"
+            if manifest_file.is_file():
+                st = manifest_file.stat()
+                hasher.update(f"|manifest={st.st_size}:{int(st.st_mtime_ns)}".encode("utf-8"))
 
         edits_file = self.notes_edits_path(safe_vid)
         if edits_file.is_file():

@@ -764,7 +764,51 @@ class FrameExtractionService:
                 if request.auto_run_ocr is not None
                 else self.settings.ocr_auto_run_after_extraction
             )
-            if should_auto_ocr:
+            vision_fast_path_started = False
+            if self.settings.vision_provider_configured:
+                try:
+                    import json as _json
+
+                    meta_p = resolve_safe_upload_path(
+                        self.settings.upload_path, f"{video_id}.meta.json"
+                    )
+                    if meta_p.is_file():
+                        meta_rec = _json.loads(meta_p.read_text(encoding="utf-8"))
+                        if bool(meta_rec.get("auto_generate_pdf", False)):
+                            from app.schemas.notes_schema import PDFGenerationRequest
+                            from app.schemas.video_schema import OutputModeEnum
+                            from app.services.notes_job_service import NotesJobService
+
+                            raw_mode = str(
+                                meta_rec.get("output_mode")
+                                or self.settings.notes_default_pdf_mode
+                                or "board-exact"
+                            ).lower()
+                            try:
+                                out_mode = OutputModeEnum(raw_mode)
+                            except ValueError:
+                                out_mode = OutputModeEnum.BOARD_EXACT
+
+                            NotesJobService(self.settings).start_pdf_generation(
+                                video_id,
+                                PDFGenerationRequest(
+                                    output_mode=out_mode,
+                                    project_id=project_id,
+                                ),
+                            )
+                            vision_fast_path_started = True
+                            logger.info(
+                                "Vision AI fast-path started directly for video %s (skipped slow Tesseract OCR).",
+                                video_id,
+                            )
+                except Exception as exc:
+                    logger.warning(
+                        "Vision AI direct fast-path skipped for video %s; falling back to OCR: %s",
+                        video_id,
+                        exc,
+                    )
+
+            if should_auto_ocr and not vision_fast_path_started:
                 try:
                     from app.schemas.ocr_schema import OCRScopeEnum, OCRStartRequest
                     from app.services.ocr_job_service import OCRJobService

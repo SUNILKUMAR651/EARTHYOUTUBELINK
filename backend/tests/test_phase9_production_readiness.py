@@ -43,6 +43,8 @@ def _phase9_settings(tmp_path: Path, **overrides) -> Settings:
         "allow_private_media_urls": False,
         "smtp_host": "",
         "smtp_from_email": "",
+        "gemini_api_key": "",
+        "openai_api_key": "",
     }
     params.update(overrides)
     s = Settings(**params)

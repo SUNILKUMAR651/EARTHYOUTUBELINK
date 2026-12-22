@@ -1207,33 +1207,56 @@ class BoardReconstructionService:
 
         ext_run = self.frame_storage.get_latest_completed_run_id(safe_vid)
         ocr_run = self.ocr_storage.get_latest_completed_run_id(safe_vid)
-        if not ext_run or not ocr_run:
+        if not ext_run:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Video content and OCR results are required before PDF generation.",
             )
 
         manifest_path = self.frame_storage.run_dir(safe_vid, ext_run, create=False) / "manifest.json"
-        results_path = self.ocr_storage.run_dir(safe_vid, ocr_run, create=False) / "results.json"
-        if not manifest_path.is_file() or not results_path.is_file():
+        if not manifest_path.is_file():
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Video content and OCR results are required before PDF generation.",
             )
 
-        # Lightweight plain JSON load (avoids slow Pydantic validation of huge bounding-box arrays)
         raw_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        raw_results = json.loads(results_path.read_text(encoding="utf-8"))
         frame_items = raw_manifest.get("frames") or []
-        ocr_items = raw_results.get("results") or []
-        if not frame_items or not ocr_items:
+        if not frame_items:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="Video content and OCR results are required before PDF generation.",
+            )
+
+        ocr_sum_raw: dict = {}
+        ocr_items: list[dict] = []
+        results_path = (
+            self.ocr_storage.run_dir(safe_vid, ocr_run, create=False) / "results.json"
+            if ocr_run
+            else None
+        )
+        if results_path is not None and results_path.is_file():
+            # Lightweight plain JSON load (avoids slow Pydantic validation of huge bounding-box arrays)
+            raw_results = json.loads(results_path.read_text(encoding="utf-8"))
+            ocr_sum_raw = raw_results.get("summary") or {}
+            ocr_items = raw_results.get("results") or []
+            if not ocr_items:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail="Video content and OCR results are required before PDF generation.",
+                )
+            resolved_ocr_run = ocr_run
+        elif self.settings.vision_provider_configured:
+            # Vision AI fast-path: build slide candidates directly from Phase 4 frames without OCR
+            ocr_items = frame_items
+            resolved_ocr_run = "vision_direct"
+        else:
             raise HTTPException(
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
                 detail="Video content and OCR results are required before PDF generation.",
             )
 
         project_ctx = self._load_project_context(safe_vid, project_id_hint=project_id)
-        ocr_sum_raw = raw_results.get("summary") or {}
         frame_sum_raw = raw_manifest.get("summary") or {}
         effective_project_id = (
             project_ctx["project_id"]
@@ -1242,7 +1265,7 @@ class BoardReconstructionService:
         )
         extraction_run_id = ocr_sum_raw.get("extraction_run_id") or frame_sum_raw.get("extraction_run_id") or ext_run
         content_version = self.notes_storage.compute_source_content_version(
-            safe_vid, extraction_run_id, ocr_run
+            safe_vid, extraction_run_id, resolved_ocr_run
         )
 
         ordered = sorted(
@@ -1488,8 +1511,8 @@ class BoardReconstructionService:
                     surface_type=str(bd_raw.get("surface_type") or "whiteboard"),
                     text_content=label_txt,
                     image_ref_type="original_frame",
-                    image_url=str(best_r.get("original_image_url") or ""),
-                    fallback_image_url=str(best_r.get("original_image_url") or ""),
+                    image_url=str(best_r.get("original_image_url") or best_r.get("image_url") or ""),
+                    fallback_image_url=str(best_r.get("original_image_url") or best_r.get("image_url") or ""),
                     ocr_confidence=float(best_r.get("ocr_confidence") or 0.0),
                     review_status="approved",
                     erasure_preserved=True,
@@ -1504,7 +1527,7 @@ class BoardReconstructionService:
             video_id=safe_vid,
             source_type=project_ctx["source_type"],
             extraction_run_id=extraction_run_id,
-            ocr_run_id=ocr_run,
+            ocr_run_id=resolved_ocr_run,
             source_content_version=content_version,
             reconstruction_version=self.settings.notes_reconstruction_version,
             total_input_frames=len(ordered),

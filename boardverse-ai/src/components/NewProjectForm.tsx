@@ -230,11 +230,14 @@ export function NewProjectForm({
     videoId: string,
     signal: AbortSignal
   ) => {
-    let ocrReady = false;
+    let readyForPdfPoll = false;
     for (let attempt = 0; attempt < 600; attempt += 1) {
       if (signal.aborted) return;
       try {
-        const ocrSt = await getOcrStatus(videoId, signal);
+        const [ocrSt, pdfSt] = await Promise.all([
+          getOcrStatus(videoId, signal),
+          getPdfStatus(videoId, signal).catch(() => null),
+        ]);
         if (signal.aborted) return;
         setLiveOcrJob(ocrSt);
         const ocrPatch: Partial<ProjectDraft> = {
@@ -249,8 +252,38 @@ export function NewProjectForm({
         setSavedUploadedDraft((prev) =>
           prev && prev.id === draftId ? { ...prev, ...ocrPatch } : prev
         );
+
+        if (pdfSt) {
+          setLivePdfJob(pdfSt);
+          const pdfPatch: Partial<ProjectDraft> = {
+            notesStatus: pdfSt.status,
+            backendNotesStatus: pdfSt.status,
+            backendNotesNotice: pdfSt.current_activity,
+            backendNotesPdfReady: pdfSt.pdf_ready,
+            latestPdfJobId: pdfSt.latest_pdf?.pdf_job_id ?? null,
+            latestPdfMode: pdfSt.latest_pdf?.output_mode ?? pdfSt.output_mode,
+            pdfOutdated: pdfSt.is_outdated,
+          };
+          onUpdateProject(draftId, pdfPatch);
+          setSavedUploadedDraft((prev) =>
+            prev && prev.id === draftId ? { ...prev, ...pdfPatch } : prev
+          );
+          if (pdfSt.pdf_ready && !pdfSt.is_outdated) {
+            onExtractionUpdated?.();
+            return;
+          }
+          // Vision AI fast-path started PDF generation directly without OCR
+          if (
+            ocrSt.status === "awaiting_ocr" &&
+            pdfSt.status !== "waiting"
+          ) {
+            readyForPdfPoll = true;
+            break;
+          }
+        }
+
         if (ocrSt.status === "ocr_completed" || ocrSt.status === "review_required") {
-          ocrReady = true;
+          readyForPdfPoll = true;
           onExtractionUpdated?.();
           break;
         }
@@ -263,7 +296,7 @@ export function NewProjectForm({
       await new Promise((resolve) => setTimeout(resolve, 2500));
     }
 
-    if (!ocrReady || signal.aborted) return;
+    if (!readyForPdfPoll || signal.aborted) return;
 
     for (let attempt = 0; attempt < 600; attempt += 1) {
       if (signal.aborted) return;

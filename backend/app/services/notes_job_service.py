@@ -128,17 +128,23 @@ class NotesJobService:
         safe_vid = validate_video_id(video_id)
         ocr_run = self.ocr_storage.get_latest_completed_run_id(safe_vid)
         ext_run_hint = self.frame_storage.get_latest_completed_run_id(safe_vid)
-        if not ocr_run or not ext_run_hint:
+        vision_enabled = bool(self.settings.vision_provider_configured)
+        if not ext_run_hint or (not ocr_run and not vision_enabled):
             return None
 
-        results_file = self.settings.ocr_path / safe_vid / ocr_run / "results.json"
+        results_file = (
+            self.settings.ocr_path / safe_vid / ocr_run / "results.json"
+            if ocr_run
+            else None
+        )
         manifest_file = self.settings.frames_path / safe_vid / ext_run_hint / "manifest.json"
         ocr_dir = self.settings.ocr_path / safe_vid
         sig_key = (
-            ocr_run,
+            ocr_run or "vision_direct",
             ext_run_hint,
             self.settings.notes_reconstruction_version,
-            self._file_sig(results_file),
+            vision_enabled,
+            self._file_sig(results_file) if results_file is not None else None,
             self._file_sig(manifest_file),
             self._file_sig(ocr_dir / "manual_corrections.json"),
             self._file_sig(ocr_dir / "review_overrides.json"),
@@ -152,7 +158,7 @@ class NotesJobService:
                 return cached[1]
 
         info: tuple[str, str, str] | None = None
-        if sig_key[3] is not None and sig_key[4] is not None:
+        if sig_key[4] is not None and sig_key[5] is not None and results_file is not None and ocr_run:
             try:
                 raw_ocr = json.loads(results_file.read_text(encoding="utf-8"))
                 raw_frame = json.loads(manifest_file.read_text(encoding="utf-8"))
@@ -169,6 +175,18 @@ class NotesJobService:
                         safe_vid, ext_run, resolved_ocr_run
                     )
                     info = (ext_run, resolved_ocr_run, live_ver)
+            except Exception:
+                info = None
+        elif vision_enabled and sig_key[5] is not None:
+            try:
+                raw_frame = json.loads(manifest_file.read_text(encoding="utf-8"))
+                frame_summary_raw = raw_frame.get("summary") or {}
+                if raw_frame.get("frames"):
+                    ext_run = frame_summary_raw.get("extraction_run_id") or ext_run_hint
+                    live_ver = self.notes_storage.compute_source_content_version(
+                        safe_vid, ext_run, "vision_direct"
+                    )
+                    info = (ext_run, "vision_direct", live_ver)
             except Exception:
                 info = None
 
@@ -858,15 +876,28 @@ class NotesJobService:
                     cancel_check=cancel_event.is_set,
                 )
                 if notes.total_blocks == 0:
+                    has_ocr = bool(self.ocr_storage.get_latest_completed_run_id(video_id))
                     _update(
                         NotesJobStageEnum.RECONSTRUCTING_BOARD,
                         45.0,
-                        "Vision AI found no readable slide text; falling back to local board reconstruction...",
+                        (
+                            "Vision AI found no readable slide text; falling back to local board reconstruction..."
+                            if has_ocr
+                            else "Vision AI found no readable slide text; falling back to clean board slides..."
+                        ),
                     )
-                    notes = self.reconstruction_service.reconstruct(
-                        video_id=video_id,
-                        project_id=req.project_id,
-                        cancel_check=cancel_event.is_set,
+                    notes = (
+                        self.reconstruction_service.reconstruct(
+                            video_id=video_id,
+                            project_id=req.project_id,
+                            cancel_check=cancel_event.is_set,
+                        )
+                        if has_ocr
+                        else self.reconstruction_service.build_fast_visual_notes(
+                            video_id=video_id,
+                            project_id=req.project_id,
+                            cancel_check=cancel_event.is_set,
+                        )
                     )
                 notes = self.apply_saved_editor_state(video_id, notes)
             else:

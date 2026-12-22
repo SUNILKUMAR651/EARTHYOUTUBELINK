@@ -272,6 +272,40 @@ class FFmpegService:
                 "Original MP4 (H.264/yuv420p) verified intact and already processing-ready; preserved unchanged without redundant re-encoding.",
             )
 
+        # OpenCV reads MP4/MOV/MKV/WEBM/AVI and HEVC/VP9/AV1 directly via FFmpeg.
+        # Probe-decode the first 5 seconds so valid uploads skip slow 15-30 min full re-encoding.
+        decode_probe_cmd = [
+            ffmpeg_bin,
+            "-v",
+            "error",
+            "-i",
+            str(source_path),
+            "-t",
+            "5",
+            "-map",
+            "0:v:0",
+            "-threads",
+            "0",
+            "-f",
+            "null",
+            "-",
+        ]
+        try:
+            decode_probe = subprocess.run(
+                decode_probe_cmd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if decode_probe.returncode == 0:
+                return (
+                    False,
+                    f"Original {metadata.video_codec.upper()} video ({source_path.suffix.lower().lstrip('.')}) verified readable without slow re-encoding; preserved unchanged for fast frame extraction.",
+                )
+        except Exception:
+            pass
+
         prepared_output = (
             self.settings.prepared_path / f"{video_id}_ready.mp4"
         ).resolve()
@@ -295,9 +329,9 @@ class FFmpegService:
                     "-c:v",
                     "libx264",
                     "-crf",
-                    "21",
+                    "22",
                     "-preset",
-                    "superfast",
+                    "ultrafast",
                     "-threads",
                     "0",
                     "-pix_fmt",
