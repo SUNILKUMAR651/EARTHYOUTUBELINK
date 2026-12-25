@@ -149,6 +149,8 @@ class YouTubeIngestionService:
     ) -> str:
         joined = "\n".join(raw_lines)
         lower = joined.lower()
+        has_po_token_hint = "po token" in lower or "gvs po token" in lower
+        has_sabr_hint = "sabr" in lower
         if "sign in to confirm" in lower or "not a bot" in lower or (
             "cookies" in lower and ("failed" in lower or "invalid" in lower or "required" in lower)
         ):
@@ -170,20 +172,42 @@ class YouTubeIngestionService:
                 "Either download the video in your browser and attach it via Associate Authorized Video, "
                 "or mount a valid signed-in YouTube cookies file at YTDLP_COOKIES_FILE (/data/youtube_cookies.txt)."
             )
-        if "private video" in lower or "members-only" in lower:
+        error_lines = [ln for ln in raw_lines if "error:" in ln.lower()]
+        err_lower = "\n".join(error_lines).lower()
+        if "private video" in err_lower or "members-only" in err_lower:
             return "This YouTube video is private or members-only and cannot be downloaded."
-        if "drm" in lower:
+        if "drm" in err_lower:
             return "This video uses DRM protection and cannot be downloaded."
         if "http error 403" in lower or "403: forbidden" in lower:
+            reasons: list[str] = []
+            if has_po_token_hint:
+                reasons.append("missing GVS PO Token")
+            if has_sabr_hint:
+                reasons.append("SABR-only streaming restriction")
+            reason_suffix = f" ({', '.join(reasons)})" if reasons else ""
+            if invalid_cookies_path is not None and not cookies_configured:
+                return (
+                    f"YouTube returned HTTP 403 Forbidden{reason_suffix} for this server IP, and "
+                    f"{invalid_cookies_path.name} had no valid YouTube/Google Netscape cookies so it was ignored. "
+                    "Export fresh cookies into /data/youtube_cookies.txt, configure a non-blocked YTDLP_PROXY, "
+                    "or download the lecture locally and attach it via Associate Authorized Video."
+                )
+            if cookies_configured:
+                return (
+                    f"YouTube returned HTTP 403 Forbidden{reason_suffix} even with server cookies. "
+                    "YouTube may have expired the cookies or blocked datacenter streaming for this video. "
+                    "Refresh /data/youtube_cookies.txt, configure YTDLP_PROXY / a PO Token provider, "
+                    "or download the lecture locally and attach it via Associate Authorized Video."
+                )
             return (
-                "YouTube returned HTTP 403 Forbidden for the video stream. "
-                "Please click Retry Download & PDF, or attach the video via Associate Authorized Video."
+                f"YouTube returned HTTP 403 Forbidden{reason_suffix} for anonymous automated download from the server IP. "
+                "Mount valid signed-in cookies at YTDLP_COOKIES_FILE (/data/youtube_cookies.txt) or configure YTDLP_PROXY, "
+                "or download the lecture in your browser and attach it via Associate Authorized Video."
             )
         if "file is larger than max-filesize" in lower or "max-filesize" in lower:
             return "Video exceeds the maximum configured size limit for download."
-        err_lines = [ln for ln in raw_lines if "error:" in ln.lower()]
-        if err_lines:
-            return err_lines[-1].strip()[:320]
+        if error_lines:
+            return error_lines[-1].strip()[:320]
         return "Failed to download video stream from YouTube URL. You can still attach a local video via Associate Authorized Video."
 
     def get_capabilities(self) -> YouTubeIngestionCapabilitiesResponse:
@@ -782,12 +806,11 @@ class YouTubeIngestionService:
             f"18/best[height<={max_h}][ext=mp4]/"
             f"best[ext=mp4]/best"
         )
-        fallback_fmt = f"best[height<={max_h}][ext=mp4]/18/best[ext=mp4]/best"
+        fallback_fmt = f"best[height<={max_h}][ext=mp4]/bestvideo[height<={max_h}][ext=mp4]/18/best[ext=mp4]/best"
 
         base_cmd_anon = [
             ytdlp_bin,
             "--no-playlist",
-            "--no-warnings",
             "--no-update",
             "--newline",
             "--progress",
@@ -894,9 +917,6 @@ class YouTubeIngestionService:
                     ln = line.strip()
                     if not ln:
                         continue
-                    captured_lines.append(ln)
-                    if len(captured_lines) > 25:
-                        captured_lines.pop(0)
                     m = _YTDLP_PROGRESS_RE.search(ln)
                     if m:
                         pct = max(1.0, min(99.0, float(m.group(1))))
@@ -914,8 +934,17 @@ class YouTubeIngestionService:
                                     "error": None,
                                 },
                             )
+                        continue
+                    captured_lines.append(ln)
+                    if len(captured_lines) > 40:
+                        captured_lines.pop(0)
 
-                ret = proc.wait(timeout=1800)
+                try:
+                    ret = proc.wait(timeout=1800)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                    raise RuntimeError("YouTube download timed out after 30 minutes.")
                 downloaded_path = None
                 for candidate in sorted(uploads_dir.glob(f"{prefix}.*")):
                     if candidate.suffix.lower() in self.settings.allowed_extensions_set and candidate.is_file():
@@ -931,10 +960,15 @@ class YouTubeIngestionService:
                     attempt_idx + 1,
                     project_id,
                     yt_id,
-                    captured_lines[-3:] if captured_lines else f"exit={ret}",
+                    captured_lines[-5:] if captured_lines else f"exit={ret}",
                 )
                 joined_lower = "\n".join(captured_lines).lower()
-                if any(k in joined_lower for k in ("private video", "members-only", "drm", "max-filesize")):
+                error_lines_lower = "\n".join(
+                    ln.lower() for ln in captured_lines if "error:" in ln.lower()
+                )
+                if "max-filesize" in joined_lower or any(
+                    k in error_lines_lower for k in ("private video", "members-only", "drm")
+                ):
                     break
 
             if not succeeded or downloaded_path is None:

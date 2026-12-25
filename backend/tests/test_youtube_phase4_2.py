@@ -648,3 +648,45 @@ def test_youtube_placeholder_cookies_ignored_and_retry_preserves_valid_cookies(t
         assert list(s_good.upload_path.glob("*_cookies.txt")) == []
     finally:
         app.dependency_overrides.clear()
+
+
+def test_ytdlp_403_diagnostics_and_drm_warning_not_terminal(tmp_path: Path) -> None:
+    """Ensure PO Token / SABR / placeholder cookies surface clearly on HTTP 403 and DRM warnings do not abort retries."""
+    from app.services.youtube_ingestion_service import YouTubeIngestionService
+
+    bad_cookies = tmp_path / "youtube_cookies.txt"
+    bad_cookies.write_text("# empty placeholder\n", encoding="utf-8")
+
+    # 1. HTTP 403 with warning-only DRM + PO Token + invalid placeholder cookies file
+    msg_bad = YouTubeIngestionService._format_ytdlp_error(
+        [
+            "WARNING: [youtube] ZjqinQk-UDY: Some tv client https formats have been skipped as they are DRM protected.",
+            "WARNING: [youtube] ZjqinQk-UDY: android_vr client https formats require a GVS PO Token which was not provided.",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        ],
+        cookies_configured=False,
+        invalid_cookies_path=bad_cookies,
+    )
+    assert "DRM protection" not in msg_bad
+    assert "missing GVS PO Token" in msg_bad
+    assert "youtube_cookies.txt" in msg_bad
+    assert "Associate Authorized Video" in msg_bad
+
+    # 2. HTTP 403 with SABR + valid cookies configured
+    msg_sabr = YouTubeIngestionService._format_ytdlp_error(
+        [
+            "WARNING: [youtube] ZjqinQk-UDY: YouTube may have enabled the SABR-only streaming experiment for the current session.",
+            "ERROR: unable to download video data: HTTP Error 403: Forbidden",
+        ],
+        cookies_configured=True,
+    )
+    assert "SABR-only streaming restriction" in msg_sabr
+    assert "even with server cookies" in msg_sabr
+
+    # 3. Genuine ERROR-level DRM message still reports DRM clearly
+    msg_drm = YouTubeIngestionService._format_ytdlp_error(
+        ["ERROR: [youtube] abcdefghijk: This video is DRM protected."],
+        cookies_configured=False,
+    )
+    assert msg_drm == "This video uses DRM protection and cannot be downloaded."
+
